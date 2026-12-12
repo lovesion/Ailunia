@@ -145,6 +145,7 @@ void MediaWidget::doLayout(Renderer& renderer, float containerWidth, float conta
   // from the same reference metrics.
   float artSize = 0.0F;
   if (showArtSlot) {
+    if (!artOnly) m_label->measure(renderer);
     const float requestedArtSize = m_artSize * m_contentScale;
     artSize = artOnly ? requestedArtSize : std::min(requestedArtSize, m_label->height());
     m_art->setVisible(true);

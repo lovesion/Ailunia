@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/demand_queue.h"
+
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -55,6 +57,12 @@ private:
     std::uint32_t channels = 2;
   };
 
+  struct ThemeSound {
+    std::filesystem::path path;
+    std::shared_ptr<const SoundBuffer> buffer;
+    bool loading = false;
+  };
+
   struct ActiveStream {
     SoundPlayer* owner = nullptr;
     pw_stream* stream = nullptr;
@@ -69,6 +77,7 @@ private:
 
   [[nodiscard]] static std::optional<std::string> decode(const std::filesystem::path& path, SoundBuffer& out);
   void loadThemeSounds();
+  void ensurePlaybackLoop();
   void playBuffer(const std::string& name, const std::shared_ptr<const SoundBuffer>& buffer);
 
   void processStream(ActiveStream& streamState);
@@ -85,7 +94,8 @@ private:
   std::string m_theme;
   bool m_shellSoundsEnabled = true;
   std::set<std::string, std::less<>> m_disabledEvents;
-  std::unordered_map<std::string, std::shared_ptr<const SoundBuffer>> m_buffers;
+  std::unordered_map<std::string, std::shared_ptr<ThemeSound>> m_themeSounds;
+  DemandQueue m_decoder{"ail-sound", 1};
   std::unordered_map<std::uint64_t, std::unordered_map<std::string, std::shared_ptr<const SoundBuffer>>>
       m_pluginBuffers;
   std::vector<std::unique_ptr<ActiveStream>> m_active;

@@ -10,6 +10,7 @@
 #include "calendar/vdir_reader.h"
 #include "config/config_service.h"
 #include "core/deferred_call.h"
+#include "core/demand_queue.h"
 #include "core/log.h"
 #include "i18n/i18n.h"
 #include "net/http_client.h"
@@ -20,14 +21,11 @@
 
 #include <algorithm>
 #include <cctype>
-#include <condition_variable>
 #include <cstdlib>
-#include <deque>
 #include <iterator>
 #include <memory>
-#include <mutex>
 #include <sodium.h>
-#include <thread>
+#include <stop_token>
 #include <unistd.h>
 #include <unordered_set>
 #include <utility>
@@ -135,19 +133,12 @@ struct CalendarService::VdirWorker : std::enable_shared_from_this<CalendarServic
         callback;
   };
 
-  VdirWorker() : m_worker([this](std::stop_token stopToken) { workerLoop(std::move(stopToken)); }) {}
   ~VdirWorker() { stop(); }
 
   bool enqueue(Request request) {
-    {
-      std::scoped_lock lock(m_mutex);
-      if (m_stopping) {
-        return false;
-      }
-      m_requests.push_back(std::move(request));
-    }
-    m_cv.notify_one();
-    return true;
+    return m_queue.post([this, request = std::move(request)]() mutable {
+      process(std::move(request), m_stop.get_token());
+    });
   }
 
   void deliver(
@@ -166,110 +157,83 @@ struct CalendarService::VdirWorker : std::enable_shared_from_this<CalendarServic
   }
 
   void stop() {
-    m_worker.request_stop();
-    {
-      std::scoped_lock lock(m_mutex);
-      m_stopping = true;
-      m_requests.clear();
-    }
-    m_cv.notify_one();
-    if (m_worker.joinable()) {
-      m_worker.join();
-    }
+    m_stop.request_stop();
+    m_queue.stop();
   }
 
 private:
-  bool accepting() const {
-    std::scoped_lock lock(m_mutex);
-    return !m_stopping;
-  }
+  bool accepting() const { return !m_stop.stop_requested(); }
 
-  void workerLoop(std::stop_token stopToken) {
-    while (true) {
-      Request request;
-      {
-        std::unique_lock lock(m_mutex);
-        m_cv.wait(lock, [this, &stopToken] { return m_stopping || stopToken.stop_requested() || !m_requests.empty(); });
-        if (m_stopping || stopToken.stop_requested()) {
-          return;
-        }
-        request = std::move(m_requests.front());
-        m_requests.pop_front();
-      }
+  void process(Request request, std::stop_token stopToken) {
+    std::error_code ec;
+    if (!std::filesystem::exists(request.rootPath, ec) || !std::filesystem::is_directory(request.rootPath, ec)) {
+      kLog.warn(
+          "vdir account {} path does not exist or is not a directory: {}", request.accountId,
+          request.rootPath.string()
+      );
+      deliver(std::move(request), calendar::SyncFailure::NotFound, {}, {}, {});
+      return;
+    }
 
-      std::error_code ec;
-      if (!std::filesystem::exists(request.rootPath, ec) || !std::filesystem::is_directory(request.rootPath, ec)) {
-        kLog.warn(
-            "vdir account {} path does not exist or is not a directory: {}", request.accountId,
-            request.rootPath.string()
-        );
-        deliver(std::move(request), calendar::SyncFailure::NotFound, {}, {}, {});
-        continue;
-      }
+    auto collections = calendar::discoverVdirCollections(request.rootPath);
+    if (collections.empty()) {
+      kLog.warn("vdir account {} found no calendar collections in {}", request.accountId, request.rootPath.string());
+      const auto rootPath = request.rootPath;
+      deliver(std::move(request), calendar::SyncFailure::NoCalendars, {}, {rootPath}, {});
+      return;
+    }
 
-      auto collections = calendar::discoverVdirCollections(request.rootPath);
-      if (collections.empty()) {
-        kLog.warn("vdir account {} found no calendar collections in {}", request.accountId, request.rootPath.string());
-        const auto rootPath = request.rootPath;
-        deliver(std::move(request), calendar::SyncFailure::NoCalendars, {}, {rootPath}, {});
-        continue;
-      }
+    std::vector<CalendarSource> sources;
+    sources.reserve(collections.size());
+    std::vector<std::filesystem::path> watchedPaths;
+    watchedPaths.reserve(collections.size() + 1);
+    watchedPaths.push_back(request.rootPath);
 
-      std::vector<CalendarSource> sources;
-      sources.reserve(collections.size());
-      std::vector<std::filesystem::path> watchedPaths;
-      watchedPaths.reserve(collections.size() + 1);
-      watchedPaths.push_back(request.rootPath);
-
-      for (const auto& col : collections) {
-        sources.push_back({
-            .id = col.id,
-            .name = col.name,
-        });
-        watchedPaths.push_back(col.path);
-      }
-
-      const std::vector<std::string> selectedIds =
-          calendar::selectedCalendarSourceIds(sources, request.configuredCalendars);
-      std::erase_if(collections, [&](const calendar::VdirCollection& col) {
-        return !std::ranges::contains(selectedIds, col.id);
+    for (const auto& col : collections) {
+      sources.push_back({
+          .id = col.id,
+          .name = col.name,
       });
+      watchedPaths.push_back(col.path);
+    }
 
-      std::vector<CalendarEvent> allEvents;
-      std::size_t remainingEvents = kMaxVdirEventsPerAccount;
-      for (auto& col : collections) {
-        if (stopToken.stop_requested()) {
-          return;
-        }
-        if (!request.displayName.empty() && collections.size() == 1) {
-          col.name = request.displayName;
-        }
-        if (!request.color.empty()) {
-          col.colorHex = request.color;
-        }
-        auto events =
-            calendar::loadVdirCollectionEvents(col, request.windowStart, request.windowEnd, remainingEvents, stopToken);
-        allEvents.insert(
-            allEvents.end(), std::make_move_iterator(events.begin()), std::make_move_iterator(events.end())
-        );
-      }
+    const std::vector<std::string> selectedIds =
+        calendar::selectedCalendarSourceIds(sources, request.configuredCalendars);
+    std::erase_if(collections, [&](const calendar::VdirCollection& col) {
+      return !std::ranges::contains(selectedIds, col.id);
+    });
 
+    std::vector<CalendarEvent> allEvents;
+    std::size_t remainingEvents = kMaxVdirEventsPerAccount;
+    for (auto& col : collections) {
       if (stopToken.stop_requested()) {
         return;
       }
-
-      deliver(
-          std::move(request), calendar::SyncFailure::None, std::move(sources), std::move(watchedPaths),
-          std::move(allEvents)
+      if (!request.displayName.empty() && collections.size() == 1) {
+        col.name = request.displayName;
+      }
+      if (!request.color.empty()) {
+        col.colorHex = request.color;
+      }
+      auto events =
+          calendar::loadVdirCollectionEvents(col, request.windowStart, request.windowEnd, remainingEvents, stopToken);
+      allEvents.insert(
+          allEvents.end(), std::make_move_iterator(events.begin()), std::make_move_iterator(events.end())
       );
     }
+
+    if (stopToken.stop_requested()) {
+      return;
+    }
+
+    deliver(
+        std::move(request), calendar::SyncFailure::None, std::move(sources), std::move(watchedPaths),
+        std::move(allEvents)
+    );
   }
 
-  mutable std::mutex m_mutex;
-  std::condition_variable m_cv;
-  std::deque<Request> m_requests;
-  bool m_stopping = false;
-  std::jthread m_worker;
+  std::stop_source m_stop;
+  DemandQueue m_queue{"ail-vdir", 1};
 };
 
 CalendarService::CalendarService(

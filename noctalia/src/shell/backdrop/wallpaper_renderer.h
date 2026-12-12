@@ -33,12 +33,12 @@ public:
   void bind(GlSharedContext& shared, wl_surface* surface);
   void makeCurrent();
   void resize(
-      std::uint32_t bufferWidth, std::uint32_t bufferHeight, std::uint32_t logicalWidth, std::uint32_t logicalHeight
+      std::uint32_t bufferWidth, std::uint32_t bufferHeight, std::uint32_t logicalWidth, std::uint32_t logicalHeight,
+      float bufferScale
   );
   void render();
-  // Renders into target; the blur scratch framebuffer lives only for this call.
   void renderBackdropContent(RenderFramebuffer& target, const BackdropPostProcessOptions& options);
-  void presentTexture(TextureId texture);
+  void presentFramebuffer(const RenderFramebuffer& target);
   void invalidateGpuResources();
   void prepareForGraphicsReset() noexcept;
   void restoreAfterGraphicsReset(GlSharedContext& shared);
@@ -47,7 +47,8 @@ public:
 
   void setTransitionState(
       TextureId tex1, TextureId tex2, float imgW1, float imgH1, float imgW2, float imgH2, float progress,
-      WallpaperTransition transition, WallpaperFillMode fillMode, const TransitionParams& params
+      WallpaperTransition transition, WallpaperFillMode fillMode, const TransitionParams& params,
+      const WallpaperSpanParams& span
   );
 
   RenderBackend* backend() const noexcept { return m_graphicsResetPending ? nullptr : m_backend.get(); }
@@ -55,10 +56,9 @@ public:
 
 private:
   void cleanup();
+  void drawCurrentWallpaper();
   void renderToFramebuffer(const RenderFramebuffer& target);
-  void blur(RenderFramebuffer& target, RenderFramebuffer& scratch, float radius, int rounds);
   void tint(RenderFramebuffer& target, Color color, float intensity);
-  void blitToSurface(TextureId texture);
   void swapBuffers();
   void checkGraphicsReset();
 
@@ -71,6 +71,7 @@ private:
   std::uint32_t m_bufferHeight = 0;
   std::uint32_t m_logicalWidth = 0;
   std::uint32_t m_logicalHeight = 0;
+  float m_bufferScale = 1.0F;
 
   TextureId m_tex1;
   TextureId m_tex2;
@@ -83,5 +84,6 @@ private:
   WallpaperFillMode m_fillMode = WallpaperFillMode::Crop;
   Color m_fillColor = rgba(0.0F, 0.0F, 0.0F, 1.0F);
   TransitionParams m_params;
+  WallpaperSpanParams m_span;
   bool m_graphicsResetPending = false;
 };

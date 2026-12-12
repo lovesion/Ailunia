@@ -78,7 +78,11 @@ pub const Ease = struct { duration_ms: f32, curve: Curve };
 pub const Item = union(enum) {
     box: struct { rect: Rect, radii: [4]f32 = @splat(0), fill: Fill, edge: ?Edge = null, ease: ?Ease = null },
     shadow: struct { rect: Rect, radii: [4]f32 = @splat(0), shadow: Shadow, ease: ?Ease = null },
-    picture: struct { key: []const u8, rect: Rect, fit: Fit = .fill, radii: [4]f32 = @splat(0), alpha: f32 = 1, flip_y: bool = false },
+    picture: struct {
+        key: []const u8, rect: Rect, fit: Fit = .fill, tile_count: ?[2]f32 = null,
+        radii: [4]f32 = @splat(0),
+        alpha: f32 = 1, flip_y: bool = false, scrim: ?Gradient = null, erase: bool = false,
+    },
     glyphs: struct { page: u32, quads: []const Quad, color: Color },
     path: Path,
 };
@@ -197,6 +201,10 @@ pub const Canvas = struct {
 - `glyphUpdate`：写入页中的一个区域。`row` 是 `pixels` 的行字节数。
 - `gpuTime`：上次调用以后完成的帧的 GPU 纳秒数，读取后清零。
 - `tapped`：帧抽取，用于测试工具。第一次调用打开抽取，抽取一直开到 `close`。打开后，每个提交显示的帧在同一个命令缓冲区中把它的 damage 矩形从画面图像复制到一个主机可见、持久映射的缓冲区。打开后的第一帧、`resize` 后的第一帧和抽取丢失后的第一帧是整个画面（一个矩形）。zui 保存最近 3 个没有读取的抽取帧。`tapped` 返回最早的、GPU 已经完成的、还没有返回过的抽取帧；没有这样的帧时返回 null。`tapped` 不等待：它用超时 0 检查这一帧的 fence。设备错误时返回 `error.Unavailable`。`ns` 是 `vkQueuePresentKHR` 返回后读取的 `std.Io.Clock.awake` 时间（Linux 上是 `CLOCK_MONOTONIC`）。`rects` 是设备像素的矩形，按顺序。`pixels` 是这些矩形的像素：矩形一个接一个，每个矩形从上到下逐行，每行从左到右，没有行填充；每个像素 4 个字节，顺序 B、G、R、A（`VK_FORMAT_B8G8R8A8_UNORM`），颜色是画面图像中的预乘 alpha 值。`rects` 和 `pixels` 有效到下一次调用 `Canvas` 的任何函数。调用方在每次 `frame` 后循环调用 `tapped` 直到 null，就不会丢失帧。3 个帧都没有读取时，下一帧覆盖最早的一帧，并且是整个画面。没有调用过 `tapped` 时，zui 不复制，不分配缓冲区。
+
+使用共享图集时，`Atlas.pictureRepeat(key, pixels)` 为平铺图片分配独立纹理。
+给场景的 `picture` 设置 `tile_count`，两个值依次是横向和纵向的重复次数，允许小数。
+普通图片与平铺图片使用不同的 key。绘制时若 `tile_count` 的有无与纹理的重复采样属性不匹配，场景跳过该图片。
 
 `Scene`：
 

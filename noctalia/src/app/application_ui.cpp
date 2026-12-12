@@ -502,6 +502,9 @@ void Application::initInputDispatch() {
     if (m_lockScreen.isActive()) {
       m_lockScreen.onLockKeysChanged();
     }
+    if constexpr (kLockKeysEnabled) {
+      if (lockKeysConsumersEnabled(m_configService.config())) m_lockKeysService.onWaylandStateChanged();
+    }
   });
   m_wayland.setKeyboardModifiersCallback([this](std::uint32_t modifiers) {
     m_windowSwitcher.onKeyboardModifiers(modifiers);
@@ -935,6 +938,8 @@ void Application::initBarDockAndLayout() {
   m_trayMenu.initialize(m_wayland, &m_configService, m_trayService.get(), &m_renderContext);
   m_trayMenu.setClosedCallback([this] { m_bar.reevaluateAutoHideAfterPopup(); });
 
+  // App icons and names must not rely on an unrelated widget's next tick.
+  m_desktopEntryPollSource.setChangeCallback([this] { m_bar.refresh(); });
   m_bar.initialize({
       .platform = m_compositorPlatform,
       .config = m_configService,

@@ -54,6 +54,7 @@ pub const Pipelines = struct {
     filter_pipeline: vk.VkPipeline = null,
     glass_pipeline: vk.VkPipeline = null,
     sampler: vk.VkSampler = null,
+    repeat_sampler: vk.VkSampler = null,
     pool: vk.VkDescriptorPool = null,
 
     pub fn create(device: *Device, lean: bool) !*Pipelines {
@@ -119,20 +120,32 @@ pub const Pipelines = struct {
             .pPoolSizes = &sizes,
         };
         try check(d.vkCreateDescriptorPool(device.handle, &pool_info, null, &self.pool));
+        self.sampler = try self.createSampler(vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        return self;
+    }
+
+    pub fn ensureRepeat(self: *Pipelines) !void {
+        if (self.repeat_sampler == null) {
+            self.repeat_sampler = try self.createSampler(vk.VK_SAMPLER_ADDRESS_MODE_REPEAT);
+        }
+    }
+
+    fn createSampler(self: *Pipelines, mode: vk.VkSamplerAddressMode) !vk.VkSampler {
         const linear = vk.VK_FILTER_LINEAR;
-        const clamp = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         const sampler_info = vk.VkSamplerCreateInfo{
             .sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = linear,
             .minFilter = linear,
             .mipmapMode = vk.VK_SAMPLER_MIPMAP_MODE_LINEAR,
-            .addressModeU = clamp,
-            .addressModeV = clamp,
-            .addressModeW = clamp,
+            .addressModeU = mode,
+            .addressModeV = mode,
+            .addressModeW = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             .maxLod = 1000,
         };
-        try check(d.vkCreateSampler(device.handle, &sampler_info, null, &self.sampler));
-        return self;
+        var sampler: vk.VkSampler = null;
+        const d = &self.device.d;
+        try check(d.vkCreateSampler(self.device.handle, &sampler_info, null, &sampler));
+        return sampler;
     }
 
     pub fn destroy(self: *Pipelines) void {
@@ -144,6 +157,7 @@ pub const Pipelines = struct {
         if (self.filter_pipeline != null) d.vkDestroyPipeline(h, self.filter_pipeline, null);
         if (self.glass_pipeline != null) d.vkDestroyPipeline(h, self.glass_pipeline, null);
         if (self.sampler != null) d.vkDestroySampler(h, self.sampler, null);
+        if (self.repeat_sampler != null) d.vkDestroySampler(h, self.repeat_sampler, null);
         if (self.pool != null) d.vkDestroyDescriptorPool(h, self.pool, null);
         if (self.glass_layout != null) d.vkDestroyPipelineLayout(h, self.glass_layout, null);
         if (self.filter_layout != null) d.vkDestroyPipelineLayout(h, self.filter_layout, null);
@@ -361,6 +375,7 @@ pub const Pipelines = struct {
         self: *Pipelines,
         buffers: [stores]vk.VkBuffer,
         views: [arrays]vk.VkImageView,
+        wrapped: [arrays]bool,
     ) !vk.VkDescriptorSet {
         const set = try self.allocate(self.main_layout);
         var buffer_infos: [stores]vk.VkDescriptorBufferInfo = undefined;
@@ -377,7 +392,10 @@ pub const Pipelines = struct {
             };
         }
         var image_infos: [arrays]vk.VkDescriptorImageInfo = undefined;
-        for (&image_infos, views) |*info, view| info.* = self.imageInfo(view);
+        for (&image_infos, views, wrapped) |*info, view, wrap| {
+            info.* = self.imageInfo(view);
+            if (wrap) info.sampler = self.repeat_sampler;
+        }
         writes[stores] = .{
             .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = set,

@@ -46,7 +46,8 @@ void WallpaperRenderer::makeCurrent() {
 }
 
 void WallpaperRenderer::resize(
-    std::uint32_t bufferWidth, std::uint32_t bufferHeight, std::uint32_t logicalWidth, std::uint32_t logicalHeight
+    std::uint32_t bufferWidth, std::uint32_t bufferHeight, std::uint32_t logicalWidth, std::uint32_t logicalHeight,
+    float bufferScale
 ) {
   if (bufferWidth == 0 || bufferHeight == 0) {
     return;
@@ -68,8 +69,40 @@ void WallpaperRenderer::resize(
   m_bufferHeight = bufferHeight;
   m_logicalWidth = logicalWidth;
   m_logicalHeight = logicalHeight;
+  m_bufferScale = bufferScale;
 
   m_backend->setViewport(bufferWidth, bufferHeight);
+}
+
+void WallpaperRenderer::drawCurrentWallpaper() {
+  // Center and Repeat use logical pixels. GLES maps these through its viewport.
+  // Recorded layers use pixels, so scale once before the compositor crops the
+  // rounded buffer to logical size times the exact fractional output scale.
+  const auto sw = static_cast<float>(m_logicalWidth);
+  const auto sh = static_cast<float>(m_logicalHeight);
+  const auto transform =
+      m_backend->supportsCustomPrograms() ? Mat3::identity() : Mat3::scale(m_bufferScale, m_bufferScale);
+  const WallpaperLayer from{.texture = m_tex1, .imageWidth = m_imgW1, .imageHeight = m_imgH1};
+  const WallpaperLayer to{.texture = m_tex2, .imageWidth = m_imgW2, .imageHeight = m_imgH2};
+
+  drawWallpaper(
+      *m_backend,
+      WallpaperDrawParams{
+          .transition = m_transition,
+          .from = from,
+          .to = m_tex2.valid() ? to : from,
+          .surfaceWidth = sw,
+          .surfaceHeight = sh,
+          .quadWidth = sw,
+          .quadHeight = sh,
+          .progress = m_tex2.valid() ? m_progress : 0.0F,
+          .fillMode = static_cast<float>(m_fillMode),
+          .params = m_params,
+          .fillColor = m_fillColor,
+          .transform = transform,
+          .span = m_span,
+      }
+  );
 }
 
 void WallpaperRenderer::render() {
@@ -83,31 +116,7 @@ void WallpaperRenderer::render() {
   m_backend->setViewport(m_bufferWidth, m_bufferHeight);
   m_backend->clear(rgba(0.0F, 0.0F, 0.0F, 1.0F));
   m_backend->setBlendMode(RenderBlendMode::StraightAlpha);
-
-  auto sw = static_cast<float>(m_logicalWidth);
-  auto sh = static_cast<float>(m_logicalHeight);
-
-  // If no second texture, just draw the first using fade at progress 0
-  TextureId tex2 = (m_tex2 != 0) ? m_tex2 : m_tex1;
-  float progress = (m_tex2 != 0) ? m_progress : 0.0F;
-
-  drawWallpaper(
-      *m_backend,
-      WallpaperDrawParams{
-          .transition = m_transition,
-          .from =
-              {.kind = WallpaperSourceKind::Image, .texture = m_tex1, .imageWidth = m_imgW1, .imageHeight = m_imgH1},
-          .to = {.kind = WallpaperSourceKind::Image, .texture = tex2, .imageWidth = m_imgW2, .imageHeight = m_imgH2},
-          .surfaceWidth = sw,
-          .surfaceHeight = sh,
-          .quadWidth = sw,
-          .quadHeight = sh,
-          .progress = progress,
-          .fillMode = static_cast<float>(m_fillMode),
-          .params = m_params,
-          .fillColor = m_fillColor,
-      }
-  );
+  drawCurrentWallpaper();
 
   float ms = elapsedSince(drawStart);
   logSlowOperation(
@@ -134,7 +143,6 @@ void WallpaperRenderer::renderToFramebuffer(const RenderFramebuffer& target) {
       || m_backend == nullptr
       || m_target == nullptr
       || !m_target->isReady()
-      || m_tex1 == 0
       || !target.valid()) {
     return;
   }
@@ -144,32 +152,14 @@ void WallpaperRenderer::renderToFramebuffer(const RenderFramebuffer& target) {
   const auto drawStart = std::chrono::steady_clock::now();
   m_backend->bindFramebuffer(target);
   m_backend->setViewport(m_bufferWidth, m_bufferHeight);
+  if (m_tex1 == 0) {
+    // Keep the tint while the first asynchronous wallpaper is pending.
+    m_backend->clear(rgba(0.0F, 0.0F, 0.0F, 0.0F));
+    return;
+  }
   m_backend->clear(rgba(0.0F, 0.0F, 0.0F, 1.0F));
   m_backend->setBlendMode(RenderBlendMode::StraightAlpha);
-
-  auto sw = static_cast<float>(m_logicalWidth);
-  auto sh = static_cast<float>(m_logicalHeight);
-
-  TextureId tex2 = (m_tex2 != 0) ? m_tex2 : m_tex1;
-  float progress = (m_tex2 != 0) ? m_progress : 0.0F;
-
-  drawWallpaper(
-      *m_backend,
-      WallpaperDrawParams{
-          .transition = m_transition,
-          .from =
-              {.kind = WallpaperSourceKind::Image, .texture = m_tex1, .imageWidth = m_imgW1, .imageHeight = m_imgH1},
-          .to = {.kind = WallpaperSourceKind::Image, .texture = tex2, .imageWidth = m_imgW2, .imageHeight = m_imgH2},
-          .surfaceWidth = sw,
-          .surfaceHeight = sh,
-          .quadWidth = sw,
-          .quadHeight = sh,
-          .progress = progress,
-          .fillMode = static_cast<float>(m_fillMode),
-          .params = m_params,
-          .fillColor = m_fillColor,
-      }
-  );
+  drawCurrentWallpaper();
   float ms = elapsedSince(drawStart);
   logSlowOperation(
       kLog, ms, "wallpaper framebuffer draw took {:.1F}ms ({}x{} logical, {}x{} buffer)", ms, m_logicalWidth,
@@ -181,18 +171,15 @@ void WallpaperRenderer::renderToFramebuffer(const RenderFramebuffer& target) {
 }
 
 void WallpaperRenderer::renderBackdropContent(RenderFramebuffer& target, const BackdropPostProcessOptions& options) {
-  if (m_backend == nullptr || !target.valid()) {
+  if (m_graphicsResetPending || !m_backend || !m_target || !m_target->isReady() || !target.valid()) {
     return;
   }
 
   renderToFramebuffer(target);
 
-  if (options.blurRadius >= 0.5F && options.blurRounds > 0) {
-    const auto scratch = createFramebuffer(target.width(), target.height());
-    if (scratch == nullptr || !scratch->valid()) {
-      return;
-    }
-    blur(target, *scratch, options.blurRadius, options.blurRounds);
+  if (m_tex1 != 0) {
+    // If scratch allocation fails, still apply the user's tint to the image.
+    m_backend->blurFramebuffer(target, options.blurRadius, options.blurRounds);
   }
 
   if (options.tintIntensity > kMinimumPostProcessAlpha) {
@@ -200,16 +187,21 @@ void WallpaperRenderer::renderBackdropContent(RenderFramebuffer& target, const B
   }
 }
 
-void WallpaperRenderer::presentTexture(TextureId texture) {
+void WallpaperRenderer::presentFramebuffer(const RenderFramebuffer& target) {
   if (m_graphicsResetPending
       || m_backend == nullptr
       || m_target == nullptr
       || !m_target->isReady()
-      || texture == TextureId{}) {
+      || !target.valid()) {
     return;
   }
 
-  blitToSurface(texture);
+  makeCurrent();
+  m_backend->bindDefaultFramebuffer();
+  m_backend->setViewport(m_bufferWidth, m_bufferHeight);
+  m_backend->setBlendMode(RenderBlendMode::Disabled);
+  m_backend->clear(rgba(0.0F, 0.0F, 0.0F, 0.0F));
+  m_backend->drawFullscreenTexture(target.colorTexture(), target.colorTextureYInverted());
   swapBuffers();
 }
 
@@ -240,24 +232,6 @@ void WallpaperRenderer::restoreAfterGraphicsReset(GlSharedContext& shared) {
   }
 }
 
-void WallpaperRenderer::blur(RenderFramebuffer& target, RenderFramebuffer& scratch, float radius, int rounds) {
-  if (m_backend == nullptr || !target.valid() || !scratch.valid() || radius < 0.5F || rounds <= 0) {
-    return;
-  }
-
-  makeCurrent();
-  m_backend->setViewport(target.width(), target.height());
-  m_backend->setBlendMode(RenderBlendMode::Disabled);
-
-  for (int round = 0; round < rounds; ++round) {
-    m_backend->bindFramebuffer(scratch);
-    m_backend->drawFramebufferBlur(target.colorTexture(), target.width(), target.height(), 1.0F, 0.0F, radius);
-
-    m_backend->bindFramebuffer(target);
-    m_backend->drawFramebufferBlur(scratch.colorTexture(), scratch.width(), scratch.height(), 0.0F, 1.0F, radius);
-  }
-}
-
 void WallpaperRenderer::tint(RenderFramebuffer& target, Color color, float intensity) {
   if (m_backend == nullptr || !target.valid() || intensity <= kMinimumPostProcessAlpha) {
     return;
@@ -266,24 +240,8 @@ void WallpaperRenderer::tint(RenderFramebuffer& target, Color color, float inten
   makeCurrent();
   m_backend->bindFramebuffer(target);
   m_backend->setViewport(target.width(), target.height());
-  // Premultiplied so the tint leaves the backdrop opaque; straight alpha would also blend alpha to 1 - t + t^2.
   m_backend->setBlendMode(RenderBlendMode::PremultipliedAlpha);
-  m_backend->drawFullscreenTint(rgba(color.r * intensity, color.g * intensity, color.b * intensity, intensity));
-}
-
-void WallpaperRenderer::blitToSurface(TextureId texture) {
-  if (m_backend == nullptr || m_target == nullptr || !m_target->isReady() || texture == 0) {
-    return;
-  }
-
-  makeCurrent();
-  m_backend->bindDefaultFramebuffer();
-  m_backend->setViewport(m_bufferWidth, m_bufferHeight);
-  m_backend->setBlendMode(RenderBlendMode::Disabled);
-  m_backend->clear(rgba(0.0F, 0.0F, 0.0F, 0.0F));
-  // Offscreen framebuffers use GL convention (Y=0 at bottom), while the
-  // window surface uses top-left logical coordinates.
-  m_backend->drawFullscreenTexture(texture, true);
+  m_backend->drawFullscreenTint(rgba(color.r, color.g, color.b, intensity));
 }
 
 void WallpaperRenderer::swapBuffers() {
@@ -318,7 +276,8 @@ std::unique_ptr<RenderFramebuffer> WallpaperRenderer::createFramebuffer(std::uin
 
 void WallpaperRenderer::setTransitionState(
     TextureId tex1, TextureId tex2, float imgW1, float imgH1, float imgW2, float imgH2, float progress,
-    WallpaperTransition transition, WallpaperFillMode fillMode, const TransitionParams& params
+    WallpaperTransition transition, WallpaperFillMode fillMode, const TransitionParams& params,
+    const WallpaperSpanParams& span
 ) {
   m_tex1 = tex1;
   m_tex2 = tex2;
@@ -330,6 +289,7 @@ void WallpaperRenderer::setTransitionState(
   m_transition = transition;
   m_fillMode = fillMode;
   m_params = params;
+  m_span = span;
 }
 
 void WallpaperRenderer::cleanup() {
@@ -352,4 +312,5 @@ void WallpaperRenderer::cleanup() {
   m_bufferHeight = 0;
   m_logicalWidth = 0;
   m_logicalHeight = 0;
+  m_bufferScale = 1.0F;
 }

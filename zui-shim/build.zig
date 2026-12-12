@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "zui", .module = zui_mod },
+            .{ .name = "vulkan", .module = zui_mod.import_table.get("vulkan").? },
         },
     });
 

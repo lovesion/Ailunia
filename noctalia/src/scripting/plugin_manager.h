@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -22,6 +22,7 @@ class ConfigService;
 namespace scripting {
 
   class PluginRegistry;
+  struct PluginManifestFile;
 
   // Resolve the [plugins] config into registry source roots + an enabled gate and
   // (re)scan. Pure disk work — never exports git files (no network). Shared by
@@ -180,6 +181,7 @@ namespace scripting {
     void spawnMaterializeEnabled(
         PluginSourceConfig source, std::filesystem::path repoRoot, std::vector<std::string> enabled
     ) const;
+    void refreshAfterExport() const;
 
     ConfigService& m_config;
     std::function<void()> m_onChanged;
@@ -192,7 +194,7 @@ namespace scripting {
     PluginsConfig m_lastApplied;
     // Applied runtime snapshot; only updated on the main thread, including
     // deferred completions of const source-materialization operations.
-    mutable std::map<std::string, std::pair<std::filesystem::path, std::string>> m_lastManifests;
+    mutable std::vector<std::shared_ptr<const PluginManifestFile>> m_lastManifests;
     bool m_applied = false;
 
     // Wall-clock of the last browse fetch per git source name; throttles store-open

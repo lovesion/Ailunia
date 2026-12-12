@@ -42,6 +42,10 @@ class Tab {
 public:
   virtual ~Tab() = default;
 
+  // Runs once per panel opening, even for tabs whose view is never requested.
+  // Pair panel-scoped work (such as shortcut watches) with onClose().
+  virtual void onPanelOpen() {}
+
   // Creates and returns the tab's root Flex container.
   // The returned node is owned by the caller (added to m_tabBodies).
   // Implementations may cache a raw pointer to it for later use.

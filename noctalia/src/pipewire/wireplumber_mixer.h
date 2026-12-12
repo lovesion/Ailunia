@@ -8,13 +8,15 @@
 #include <poll.h>
 #include <vector>
 
+class PipeWireService;
+
 // Sets volume/mute for device sinks/sources through WirePlumber's mixer-api plugin
 // (the same path `wpctl` uses internally), so pipewire-pulse / pavucontrol stay in sync
 // without forking an external process or racing writes. Owns a private WpCore on a
 // dedicated GMainContext, bridged into the poll loop as a PollSource.
 class WirePlumberMixer final : public PollSource {
 public:
-  WirePlumberMixer();
+  explicit WirePlumberMixer(const PipeWireService& service);
   ~WirePlumberMixer() override;
 
   WirePlumberMixer(const WirePlumberMixer&) = delete;

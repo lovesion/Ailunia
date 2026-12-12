@@ -34,6 +34,9 @@ public:
   // True while a surface/frame is current and the atlas can accept uploads.
   [[nodiscard]] virtual bool glyphAtlasReady() const = 0;
 
+  // Cached page coordinates are valid only for this atlas lifetime.
+  [[nodiscard]] virtual std::uint64_t glyphAtlasGeneration() const noexcept = 0;
+
   // Uploads premultiplied RGBA8 pixels. Returns the page and top-left spot.
   [[nodiscard]] virtual std::optional<GlyphAtlasSpot>
   uploadGlyphBitmap(int width, int height, const std::uint8_t* rgba, int row) = 0;

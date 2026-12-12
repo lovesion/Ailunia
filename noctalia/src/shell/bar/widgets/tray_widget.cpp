@@ -283,7 +283,6 @@ void TrayWidget::doLayout(Renderer& renderer, float containerWidth, float contai
         .verticalGap = resolvedInlineEntryGap(),
     });
   }
-  layoutHoverOverlays();
 }
 
 void TrayWidget::doUpdate(Renderer& renderer) {

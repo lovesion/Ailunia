@@ -97,6 +97,19 @@ pub const Atlas = struct {
         return a.textures.storeFullRes(key, pixels, opts, a.device.max_image_dim);
     }
 
+    pub fn pictureRepeat(a: *Atlas, key: []const u8, pixels: zui.Pixels) zui.Error!void {
+        const w = pixels.width;
+        const h = pixels.height;
+        if (!surface.validateDimensions(w, h, a.device.max_image_dim)) return error.Unavailable;
+        if (pixels.format != .rgba8 or pixels.bytes.len < surface.expectedRgbaBytes(w, h)) {
+            return error.Unavailable;
+        }
+        try a.pictureFullRes(key, pixels, .{ .repeat = true });
+        const p = a.textures.pictures.get(key) orelse return error.Unavailable;
+        errdefer a.dropPicture(key);
+        a.sync(p.texture) catch return error.Unavailable;
+    }
+
     pub fn updateStream(a: *Atlas, key: []const u8, pixels: zui.Pixels) Allocator.Error!void {
         return a.textures.storeFullRes(
             key,
@@ -201,11 +214,16 @@ pub const Atlas = struct {
         const class = a.textures.slots[index].class;
         if (class == canvas.external_class) return;
         const layers = a.textures.slots[index].layers;
-        if (class == canvas.surface_class) {
+        if (canvas.isSurface(class)) {
             const info = a.textures.surfaces[index];
             const same = a.held[index] == class and a.arrays[index].width == info.width and
                 a.arrays[index].height == info.height and a.arrays[index].layers == layers;
             if (same) return;
+            const repeated = class == canvas.repeat_class;
+            if (repeated) {
+                const p = a.device.pipelines orelse return error.Unavailable;
+                try p.ensureRepeat();
+            }
             try a.park(index);
             const usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                 vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -213,7 +231,7 @@ pub const Atlas = struct {
                 .width = info.width,
                 .height = info.height,
                 .layers = layers,
-                .levels = 1,
+                .levels = if (repeated) mipLevels(info.width, info.height) else 1,
                 .array = true,
             };
             a.arrays[index] = try Image.create(a.device, shape, vk.VK_FORMAT_R8G8B8A8_UNORM, usage);
@@ -281,6 +299,31 @@ pub const Atlas = struct {
 };
 
 const Due = struct { size: [2]u32, at: usize = 0, upload: ?canvas.Upload = null };
+
+fn mipLevels(width: u32, height: u32) u32 {
+    return 1 + @as(u32, std.math.log2_int(u32, @max(width, height)));
+}
+
+test "repeat mips fit exact odd dimensions and unavailable slots do not use buckets" {
+    try std.testing.expectEqual(3, mipLevels(5, 1));
+    try std.testing.expectEqual(1, mipLevels(1, 1));
+    try std.testing.expectEqual(2, canvas.mipSide(5, true));
+    try std.testing.expectEqual(1, canvas.mipSide(1, true));
+    try std.testing.expectEqual(3, canvas.mipSide(5, false));
+    var device: gpu.Device = undefined;
+    device.max_image_dim = 8192;
+    device.pipelines = null;
+    const textures = try canvas.Textures.init(std.testing.allocator);
+    var a: Atlas = .{ .gpa = std.testing.allocator, .device = &device, .textures = textures };
+    defer a.textures.deinit();
+    const tex: zui.Pixels = .{ .width = 1, .height = 1, .format = .rgba8, .bytes = "rgba" };
+    try std.testing.expectError(error.Unavailable, a.pictureRepeat("tile", tex));
+    try std.testing.expectEqual(0, a.textures.uploads.items.len);
+    try std.testing.expect(a.pictureSize("tile") == null);
+    for (&a.textures.slots) |*slot| slot.class = canvas.surface_class;
+    try std.testing.expectError(error.Unavailable, a.pictureRepeat("full", tex));
+    try std.testing.expect(a.pictureSize("full") == null);
+}
 
 const Parked = struct { image: Image, marks: [canvas.seat_count]?targets.Mark };
 

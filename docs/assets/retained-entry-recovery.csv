@@ -1,0 +1,33 @@
+revision,phase,new_markers,expected_markers,expected_errors,changed_pixels,verdict
+e6ec4cd,initial,desktop START|layer STEADY,desktop START|layer STEADY,0,,ok
+e6ec4cd,first-home,tile START,tile START,0,,ok
+e6ec4cd,same-hidden,,,0,,ok
+e6ec4cd,same-home,tile START,,0,0,"loads, reload"
+e6ec4cd,broken-home,,,1,,ok
+e6ec4cd,fixed-hidden,,,0,,ok
+e6ec4cd,fixed-home,,tile FIXED,0,0,"loads, no pixel change"
+e6ec4cd,anchor-home,tile READY,tile READY,0,,ok
+e6ec4cd,renamed-home,,desktop MOVED|tile MOVED,0,0,"loads, no pixel change"
+e6ec4cd,backup-home,desktop START|tile READY,,0,0,"loads, reload"
+e6ec4cd,obsolete-home,,,0,0,ok
+e6ec4cd,edited-home,,tile EDITED,0,0,"loads, no pixel change"
+e6ec4cd,renamed,,,0,0,no pixel change
+e6ec4cd,edited,,desktop EDITED,0,0,"loads, no pixel change"
+e6ec4cd,reopen-home,tile ORPHAN,,0,263,"loads, reload"
+e6ec4cd,shutdown,,,0,,ok
+224b3f1,initial,desktop START|layer STEADY,desktop START|layer STEADY,0,,ok
+224b3f1,first-home,tile START,tile START,0,,ok
+224b3f1,same-hidden,,,0,,ok
+224b3f1,same-home,,,0,0,ok
+224b3f1,broken-home,,,1,,ok
+224b3f1,fixed-hidden,,,0,,ok
+224b3f1,fixed-home,tile FIXED,tile FIXED,0,11376,ok
+224b3f1,anchor-home,tile READY,tile READY,0,,ok
+224b3f1,renamed-home,desktop MOVED|tile MOVED,desktop MOVED|tile MOVED,0,11376,ok
+224b3f1,backup-home,,,0,0,ok
+224b3f1,obsolete-home,,,0,0,ok
+224b3f1,edited-home,tile EDITED,tile EDITED,0,11376,ok
+224b3f1,renamed,,,0,2272,ok
+224b3f1,edited,desktop EDITED,desktop EDITED,0,2184,ok
+224b3f1,reopen-home,,,0,0,ok
+224b3f1,shutdown,,,0,,ok

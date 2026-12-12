@@ -25,12 +25,18 @@ TextureHandle BlurCache::get(
   }
   m_layer.resize(backend, width, height);
 
+  bool complete = true;
   m_layer.ensure([&](RenderFramebuffer& target) {
     backend.disableScissor();
     backend.bindFramebuffer(target);
     backend.setViewport(width, height);
     backend.setBlendMode(RenderBlendMode::Disabled);
     backend.clear(rgba(0.0F, 0.0F, 0.0F, 1.0F));
+    // GLES samples a bottom-up framebuffer. Recorded layers replay the
+    // original top-down commands, so flipping the source would invert it.
+    const auto transform = target.colorTextureYInverted()
+        ? Mat3::translation(0.0F, static_cast<float>(height)) * Mat3::scale(1.0F, -1.0F)
+        : Mat3::identity();
     backend.drawImage(
         RenderImageDraw{
             .texture = source.id,
@@ -41,23 +47,16 @@ TextureHandle BlurCache::get(
             .fitMode = RenderImageFitMode::Cover,
             .textureWidth = static_cast<float>(source.width),
             .textureHeight = static_cast<float>(source.height),
-            .transform = Mat3::translation(0.0F, static_cast<float>(height)) * Mat3::scale(1.0F, -1.0F),
+            .transform = transform,
         }
     );
 
-    // Scratch is needed only while rebuilding; rebuilds happen only when the source, radius or rounds change.
-    if (radius >= 0.5F && rounds > 0) {
-      if (auto* scratch = m_layer.scratch(); scratch != nullptr) {
-        for (int round = 0; round < rounds; ++round) {
-          backend.bindFramebuffer(*scratch);
-          backend.drawFramebufferBlur(target.colorTexture(), width, height, 1.0F, 0.0F, radius);
-          backend.bindFramebuffer(target);
-          backend.drawFramebufferBlur(scratch->colorTexture(), width, height, 0.0F, 1.0F, radius);
-        }
-      }
-      m_layer.releaseScratch();
-    }
+    complete = backend.blurFramebuffer(target, radius, rounds);
   });
+  if (!complete) {
+    // Present the original this frame and retry a failed allocation next time.
+    m_layer.invalidate();
+  }
 
   backend.bindDefaultFramebuffer();
 

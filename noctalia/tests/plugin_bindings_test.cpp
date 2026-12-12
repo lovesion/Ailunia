@@ -91,7 +91,18 @@ order = ["a", "b"]
   checkConfigSetting("shell.nope", "assert(v == nil)");
   TEST_CHECK(runLuau(state, "=ui-prelude", scripting::kUiPrelude));
   TEST_CHECK(runLuau(state, "=empty-accepts", "panel.render(ui.dropZone({ accepts = {} }))"));
-  TEST_CHECK(context.patch.uiTree.has_value());
+  TEST_CHECK(context.patch.uiTree != nullptr);
+  // An absent patch must not clear a retained panel. Equal re-renders share
+  // the latest immutable tree without forcing another layout.
+  ui::UiTree retained;
+  TEST_CHECK(ui::adoptTree(retained, context.patch.uiTree));
+  const auto previous = retained;
+  TEST_CHECK(!ui::adoptTree(retained, {}));
+  TEST_CHECK(retained == previous);
+  TEST_CHECK(runLuau(state, "=equal-accepts", "panel.render(ui.dropZone({ accepts = {} }))"));
+  TEST_CHECK(previous != context.patch.uiTree);
+  TEST_CHECK(!ui::adoptTree(retained, context.patch.uiTree));
+  TEST_CHECK(retained == context.patch.uiTree);
   const auto acceptsProp = context.patch.uiTree->props.find("accepts");
   TEST_CHECK(acceptsProp != context.patch.uiTree->props.end());
   const auto* strings = std::get_if<std::vector<std::string>>(&acceptsProp->second);
@@ -101,7 +112,9 @@ order = ["a", "b"]
 
   context.patch = {};
   TEST_CHECK(runLuau(state, "=empty-graph", "panel.render(ui.graph({ values = {} }))"));
-  TEST_CHECK(context.patch.uiTree.has_value());
+  TEST_CHECK(context.patch.uiTree != nullptr);
+  TEST_CHECK(ui::adoptTree(retained, context.patch.uiTree));
+  TEST_CHECK(retained->type == "graph" && previous->props.contains("accepts"));
   const auto valuesProp = context.patch.uiTree->props.find("values");
   TEST_CHECK(valuesProp != context.patch.uiTree->props.end());
   const auto* numbers = std::get_if<std::vector<double>>(&valuesProp->second);
@@ -117,7 +130,7 @@ order = ["a", "b"]
       "panel.render(ui.segmented({ options = { 'a', { label = 'b', glyph = 'g' }, { label = 'c', value = '' }, { glyph "
       "= 'h', value = 'v', tooltip = 't' } } }))"
   ));
-  TEST_CHECK(context.patch.uiTree.has_value());
+  TEST_CHECK(context.patch.uiTree != nullptr);
   const auto optionsProp = context.patch.uiTree->props.find("options");
   TEST_CHECK(optionsProp != context.patch.uiTree->props.end());
   const auto* options = std::get_if<std::vector<ui::UiOption>>(&optionsProp->second);
@@ -140,14 +153,14 @@ order = ["a", "b"]
   TEST_CHECK(runLuau(
       state, "=segmented-option-bad-type", "panel.render(ui.segmented({ options = { { label = 'x', value = 42 } } }))"
   ));
-  TEST_CHECK(context.patch.uiTree.has_value());
+  TEST_CHECK(context.patch.uiTree != nullptr);
   TEST_CHECK(!context.patch.uiTree->props.contains("options"));
 
   // An empty bare string would be a blank segment: the label-or-glyph rule
   // applies to both representations.
   context.patch = {};
   TEST_CHECK(runLuau(state, "=segmented-option-empty-string", "panel.render(ui.segmented({ options = { '' } }))"));
-  TEST_CHECK(context.patch.uiTree.has_value());
+  TEST_CHECK(context.patch.uiTree != nullptr);
   TEST_CHECK(!context.patch.uiTree->props.contains("options"));
 
   // An option needs a label or a glyph (no value-backfilled label).
@@ -155,7 +168,7 @@ order = ["a", "b"]
   TEST_CHECK(
       runLuau(state, "=segmented-option-no-label", "panel.render(ui.segmented({ options = { { value = 'd' } } }))")
   );
-  TEST_CHECK(context.patch.uiTree.has_value());
+  TEST_CHECK(context.patch.uiTree != nullptr);
   TEST_CHECK(!context.patch.uiTree->props.contains("options"));
 
   // A glyph-only option needs an explicit value and a tooltip explaining it.
@@ -164,7 +177,7 @@ order = ["a", "b"]
       state, "=segmented-option-no-tooltip",
       "panel.render(ui.segmented({ options = { { glyph = 'h', value = 'v' } } }))"
   ));
-  TEST_CHECK(context.patch.uiTree.has_value());
+  TEST_CHECK(context.patch.uiTree != nullptr);
   TEST_CHECK(!context.patch.uiTree->props.contains("options"));
 
   // `key` is lifted out of the props into the node's identity, and only a string
@@ -176,7 +189,7 @@ order = ["a", "b"]
         std::pair{"panel.render(ui.label({ text = 'x' }))", ""}, std::pair{"panel.render(ui.label())", ""}}) {
     context.patch = {};
     TEST_CHECK(runLuau(state, "=key-extraction", source));
-    TEST_CHECK(context.patch.uiTree.has_value());
+    TEST_CHECK(context.patch.uiTree != nullptr);
     TEST_CHECK(context.patch.uiTree->key == expectedKey);
     TEST_CHECK(!context.patch.uiTree->props.contains("key"));
   }
@@ -192,7 +205,7 @@ order = ["a", "b"]
       "  ui.button({ key = 'b', onClick = function() clicked = 'b' end }),\n"
       "}))"
   ));
-  TEST_CHECK(context.patch.uiTree.has_value());
+  TEST_CHECK(context.patch.uiTree != nullptr);
   std::string firstRenderName;
   TEST_CHECK(context.patch.uiTree->children.size() == 2);
   for (const auto& [child, expected] : {std::pair{0, "a"}, std::pair{1, "b"}}) {
@@ -232,7 +245,7 @@ order = ["a", "b"]
       "  ui.button({ key = 'a', onClick = function() clicked = 'a2' end }),\n"
       "}))"
   ));
-  TEST_CHECK(context.patch.uiTree.has_value() && !context.patch.uiTree->children.empty());
+  TEST_CHECK(context.patch.uiTree != nullptr && !context.patch.uiTree->children.empty());
   const auto& rerenderedButton = context.patch.uiTree->children.front();
   const auto onClick = rerenderedButton.props.find("onClick");
   const auto* rerenderedName =
@@ -260,7 +273,7 @@ order = ["a", "b"]
       "  }),\n"
       "}))"
   ));
-  TEST_CHECK(context.patch.uiTree.has_value() && !context.patch.uiTree->children.empty());
+  TEST_CHECK(context.patch.uiTree != nullptr && !context.patch.uiTree->children.empty());
   const auto& multiButton = context.patch.uiTree->children.front();
   for (const auto& [prop, expected] :
        {std::pair{"onClick", "left"}, std::pair{"onRightClick", "right"}, std::pair{"onHover", "hover:true"}}) {

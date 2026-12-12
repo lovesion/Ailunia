@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -181,6 +182,31 @@ namespace scripting {
 
     const PluginEntry* findEntry(std::string_view entryId) const;
   };
+
+  // A whole-directory update can preserve both the pathname and the manifest
+  // contents while replacing every directory watch.
+  struct PluginDirectoryId {
+    std::uintmax_t device = 0;
+    std::uintmax_t inode = 0;
+    bool operator==(const PluginDirectoryId&) const = default;
+  };
+
+  // A winning registry entry and its change detector must describe the same read.
+  // Each read checks the complete file. Unchanged revisions can share the parsed data.
+  struct PluginManifestFile {
+    std::filesystem::path dir;
+    std::string contents;
+    PluginManifest manifest;
+    PluginDirectoryId directoryId;
+  };
+
+  std::shared_ptr<const PluginManifestFile>
+  readPluginManifestFile(const std::filesystem::path& manifestPath, std::string* error);
+
+  // An export is checked once under a temporary name. Only published paths
+  // can be read again and benefit from the shared manifest cache.
+  std::optional<PluginManifest>
+  parseStagedPluginManifest(const std::filesystem::path& manifestPath, std::string* error);
 
   // Canonical plugin version: three non-negative decimal components without leading zeros.
   bool isValidPluginVersion(std::string_view version);

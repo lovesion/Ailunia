@@ -73,7 +73,7 @@ No special linker is required. The default linker from the compiler driver is fi
 - Recommended: `meson setup build --buildtype=release`, then compile/install.
 - Do **not** enable `-Dnative_optimizations=true` for distro packages (CPU-local codegen; not portable).
 - Tests: `-Dtests=disabled` (or leave `auto`, which skips tests for release).
-- `jemalloc`: recommended on glibc; Meson feature option `-Djemalloc=auto|enabled|disabled`. Only used on glibc builds.
+- `jemalloc` is optional on glibc. `-Djemalloc=auto` uses the system allocator in zui builds and detects jemalloc for GLES-only builds. Set `-Djemalloc=enabled` or `-Djemalloc=disabled` to override this choice.
 - `system_libraries`: `-Dsystem_libraries=true` links system copies of the vendored libraries instead of building `third_party/`. See [Vendored](#vendored-no-system-package) for the expected layout.
 - `pam_service`: PAM service the lock screen authenticates against, `login` by default. A different service (for example `-Dpam_service=noctalia`) needs a matching `/etc/pam.d/<service>` shipped by the package.
 
@@ -82,12 +82,15 @@ Prefix/datadir are baked into the binary via `NOCTALIA_INSTALL_PREFIX` / `NOCTAL
 ### Installed layout
 
 ```text
-<prefix>/bin/noctalia
+<prefix>/bin/ailunia
+<prefix>/bin/ailuniactl
+<prefix>/bin/noctalia -> ailunia
 <prefix>/libexec/noctalia/noctalia-pam-helper
 <prefix>/share/noctalia/assets/...
-<prefix>/share/applications/dev.noctalia.Noctalia.desktop
-<prefix>/share/applications/dev.noctalia.Noctalia.Annotator.desktop
-<prefix>/share/icons/hicolor/scalable/apps/noctalia.svg
+<prefix>/share/applications/icu.mismiaow.ailunia.desktop
+<prefix>/share/applications/icu.mismiaow.ailunia.Annotator.desktop
+<prefix>/share/icons/hicolor/scalable/apps/icu.mismiaow.ailunia.svg
+<prefix>/share/icons/hicolor/512x512/apps/icu.mismiaow.ailunia.png
 ```
 
 The shipped `assets/` tree is **required at runtime**. Shipping only the binary breaks fonts, translations, templates, glyphs, and sounds. The lock screen also needs `noctalia-pam-helper`.
@@ -164,7 +167,9 @@ Notes packagers hit often:
 
 Shipped under `third_party/`: Luau, fzy, Material Color Utilities; Wuffs ships under `lib/third_party/`, beside the shared UI library that uses it. Each carries its own license file beside the code.
 
-With `-Dsystem_libraries=true`, Meson uses system copies of all four instead; the option is all-or-nothing. None of them ship pkg-config files, so Meson finds them by library and header name on the compiler search paths:
+Ailunia uses 4 and 8 KiB pages in the [bundled Luau allocator](third_party/luau/VM/src/lmem.cpp) to reduce unused space in small plugin VMs. A system Luau build keeps its own allocator settings. The per-entry VM and memory limit are the same in both builds.
+
+With `-Dsystem_libraries=true`, Meson uses system copies of all four. The option is all-or-nothing. None of them ship pkg-config files, so Meson finds them by library and header name on the compiler search paths:
 
 | Library                  | Libraries                                                                             | Headers                          |
 | ------------------------ | ------------------------------------------------------------------------------------- | -------------------------------- |

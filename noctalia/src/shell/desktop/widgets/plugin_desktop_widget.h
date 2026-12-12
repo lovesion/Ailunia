@@ -76,7 +76,7 @@ private:
 
   Flex* m_flex = nullptr;
   ui::UiTreeReconciler m_reconciler;
-  std::optional<ui::UiTreeNode> m_tree;
+  ui::UiTree m_tree;
   bool m_treeDirty = false;
   bool m_scriptVisible = true;
   int m_updateIntervalMs = 1000;

@@ -308,6 +308,7 @@ MainLoop::MainLoop(WaylandConnection& wayland, Bar& bar, PollSourcesProvider sou
     : m_wayland(wayland), m_bar(bar), m_sourcesProvider(std::move(sourcesProvider)) {}
 
 void MainLoop::run() {
+  memory_trim::Schedule reclaim;
   if (idleProfileEnabled()) {
     kLog.info(
         "NOCTALIA_IDLE_PROFILE enabled; logging idle wake/render profile every {}s",
@@ -457,7 +458,7 @@ void MainLoop::run() {
 
     // Wake for the next reclaim deadline instead of on a fixed tick, so a quiet
     // session pays no extra wakeups.
-    const int trimTimeoutMs = memory_trim::nextWakeMs(m_lastTrim);
+    const int trimTimeoutMs = reclaim.nextWakeMs(std::chrono::steady_clock::now());
     if (pollTimeout < 0 || trimTimeoutMs < pollTimeout) {
       pollTimeout = trimTimeoutMs;
     }
@@ -511,7 +512,6 @@ void MainLoop::run() {
     opStart = pollStart;
     const int pollResult = ::poll(pollFds.data(), pollFds.size(), pollTimeout);
     ms = elapsedSince(pollStart);
-    memory_trim::maybeRun(m_lastTrim);
     if (idleProfileEnabled()) {
       auto& profile = idleProfile();
       profile.pollWaitMs += ms;
@@ -687,6 +687,10 @@ void MainLoop::run() {
     }
     logSlowMainLoopOperation(ms, "queued surface rendering took {:.1F}ms", ms);
 
+    // Finish Wayland I/O and deliver the frame before purging cold code.
+    const auto frameEnd = std::chrono::steady_clock::now();
+    if (hadRenders) reclaim.rendered(frameEnd);
+    reclaim.maybeRun(frameEnd);
     maybeReportIdleProfile();
   }
 

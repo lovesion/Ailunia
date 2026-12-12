@@ -221,7 +221,7 @@ void DesktopWidgetsController::setWallpaperMask(
 
   mask->ownerId = ownerId;
   m_wallpaperMasks.insert_or_assign(outputName, std::move(*mask));
-  syncWallpaperMasks();
+  syncWallpaperMasks(outputName);
 }
 
 void DesktopWidgetsController::clearWallpaperMasks(std::uint64_t ownerId) {
@@ -235,9 +235,9 @@ void DesktopWidgetsController::clearWallpaperMasks(std::uint64_t ownerId) {
   }
 }
 
-void DesktopWidgetsController::syncWallpaperMasks() {
+void DesktopWidgetsController::syncWallpaperMasks(std::string_view publishedOutput) {
   if (m_host != nullptr) {
-    m_host->setWallpaperMasks(m_wallpaperMasks);
+    m_host->setWallpaperMasks(m_wallpaperMasks, publishedOutput);
   }
 }
 

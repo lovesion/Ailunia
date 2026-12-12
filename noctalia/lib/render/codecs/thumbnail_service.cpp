@@ -15,6 +15,7 @@
 #include <fstream>
 #include <optional>
 #include <sys/eventfd.h>
+#include <thread>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -164,20 +165,12 @@ void ThumbnailService::Subscription::disconnect() {
   disconnect();
 }
 
-ThumbnailService::ThumbnailService() {
+ThumbnailService::ThumbnailService()
+    : m_decodes("ail-thumb", std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2U, kMinWorkers, kMaxWorkers)) {
   m_eventFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   if (m_eventFd < 0) {
     kLog.warn("failed to create eventfd; thumbnail wakeups will be disabled");
   }
-
-  const unsigned hc = std::thread::hardware_concurrency();
-  const std::size_t suggested = (hc == 0) ? kMinWorkers : std::max<std::size_t>(kMinWorkers, hc / 2);
-  const std::size_t n = std::clamp<std::size_t>(suggested, kMinWorkers, kMaxWorkers);
-  m_workers.reserve(n);
-  for (std::size_t i = 0; i < n; ++i) {
-    m_workers.emplace_back([this] { workerLoop(); });
-  }
-  kLog.info("spawned {} decode worker(s)", n);
 }
 
 ThumbnailService::~ThumbnailService() {
@@ -187,16 +180,7 @@ ThumbnailService::~ThumbnailService() {
   m_pendingListeners.clear();
   m_readyListeners.clear();
 
-  {
-    std::scoped_lock lock(m_queueMutex);
-    m_shutdown.store(true);
-  }
-  m_queueCv.notify_all();
-  for (auto& t : m_workers) {
-    if (t.joinable()) {
-      t.join();
-    }
-  }
+  m_decodes.stop();
 
   deleteAllTextures();
 
@@ -304,21 +288,16 @@ void ThumbnailService::release(const std::string& path, int targetPx) {
   }
   m_entries.erase(it);
 
-  std::scoped_lock lock(m_queueMutex);
   if (m_inFlight.contains(key)) {
     m_canceled.insert(key);
   }
 }
 
 void ThumbnailService::enqueueDecodeIfNeeded(const RequestKey& key) {
-  std::scoped_lock lock(m_queueMutex);
   m_canceled.erase(key);
-  if (m_inFlight.contains(key)) {
-    return;
+  if (m_inFlight.insert(key).second) {
+    m_decodes.post([this, key] { decodeThumbnail(key); });
   }
-  m_inFlight.insert(key);
-  m_jobQueue.push_back(key);
-  m_queueCv.notify_one();
 }
 
 bool ThumbnailService::uploadPending(TextureManager& textures) {
@@ -336,16 +315,8 @@ bool ThumbnailService::uploadPending(TextureManager& textures) {
 
   bool changed = false;
   for (auto& job : jobs) {
-    bool dropped = false;
-    {
-      std::scoped_lock lock(m_queueMutex);
-      m_inFlight.erase(job.key);
-      if (auto c = m_canceled.find(job.key); c != m_canceled.end()) {
-        m_canceled.erase(c);
-        dropped = true;
-      }
-    }
-    if (dropped) {
+    m_inFlight.erase(job.key);
+    if (m_canceled.erase(job.key) != 0) {
       continue;
     }
 
@@ -492,76 +463,63 @@ void ThumbnailService::notifyReady(const RequestKey& key, TextureHandle handle) 
   }
 }
 
-void ThumbnailService::workerLoop() {
-  while (true) {
-    RequestKey key;
-    {
-      std::unique_lock<std::mutex> lock(m_queueMutex);
-      m_queueCv.wait(lock, [this] { return m_shutdown.load() || !m_jobQueue.empty(); });
-      if (m_shutdown.load()) {
+void ThumbnailService::decodeThumbnail(const RequestKey& key) {
+  const std::string& path = key.path;
+  DecodedJob result;
+  result.key = key;
+
+  if (const auto cachePath = cachePathForSource(path, key.targetPx); cachePath.has_value()) {
+    auto cachedBytes = FileUtils::readBinaryFile(cachePath->string());
+    if (!cachedBytes.empty()) {
+      if (auto cached = codecs::decodeRasterImage(cachedBytes.data(), cachedBytes.size())) {
+        result.rgba = std::move(cached->pixels);
+        result.width = cached->width;
+        result.height = cached->height;
+        pushResult(std::move(result));
         return;
       }
-      key = std::move(m_jobQueue.front());
-      m_jobQueue.pop_front();
+
+      std::error_code ec;
+      std::filesystem::remove(*cachePath, ec);
     }
-
-    const std::string& path = key.path;
-    DecodedJob result;
-    result.key = key;
-
-    if (const auto cachePath = cachePathForSource(path, key.targetPx); cachePath.has_value()) {
-      auto cachedBytes = FileUtils::readBinaryFile(cachePath->string());
-      if (!cachedBytes.empty()) {
-        if (auto cached = codecs::decodeRasterImage(cachedBytes.data(), cachedBytes.size())) {
-          result.rgba = std::move(cached->pixels);
-          result.width = cached->width;
-          result.height = cached->height;
-          pushResult(std::move(result));
-          continue;
-        }
-
-        std::error_code ec;
-        std::filesystem::remove(*cachePath, ec);
-      }
-    }
-
-    auto bytes = FileUtils::readBinaryFile(path);
-    if (bytes.empty()) {
-      result.failed = true;
-      pushResult(std::move(result));
-      continue;
-    }
-
-    auto decoded = codecs::decodeRasterImage(bytes.data(), bytes.size());
-    if (!decoded) {
-      result.failed = true;
-      pushResult(std::move(result));
-      continue;
-    }
-
-    int w = decoded->width;
-    int h = decoded->height;
-    auto pixels = std::move(decoded->pixels);
-
-    if (!resizeThumbnail(pixels, w, h, key.targetPx)) {
-      result.failed = true;
-      pushResult(std::move(result));
-      continue;
-    }
-
-    if (const auto cachePath = cachePathForSource(path, key.targetPx); cachePath.has_value()) {
-      const auto rgb = rgbaToRgb(pixels);
-      std::uint8_t* encoded = nullptr;
-      const std::size_t encodedSize = WebPEncodeRGB(rgb.data(), w, h, w * 3, kThumbnailWebPQuality, &encoded);
-      if (encoded != nullptr && encodedSize > 0) {
-        writeFile(*cachePath, encoded, encodedSize);
-        WebPFree(encoded);
-      }
-    }
-
-    result.rgba = std::move(pixels);
-    result.width = w;
-    result.height = h;
-    pushResult(std::move(result));
   }
+
+  auto bytes = FileUtils::readBinaryFile(path);
+  if (bytes.empty()) {
+    result.failed = true;
+    pushResult(std::move(result));
+    return;
+  }
+
+  auto decoded = codecs::decodeRasterImage(bytes.data(), bytes.size());
+  if (!decoded) {
+    result.failed = true;
+    pushResult(std::move(result));
+    return;
+  }
+
+  int w = decoded->width;
+  int h = decoded->height;
+  auto pixels = std::move(decoded->pixels);
+
+  if (!resizeThumbnail(pixels, w, h, key.targetPx)) {
+    result.failed = true;
+    pushResult(std::move(result));
+    return;
+  }
+
+  if (const auto cachePath = cachePathForSource(path, key.targetPx); cachePath.has_value()) {
+    const auto rgb = rgbaToRgb(pixels);
+    std::uint8_t* encoded = nullptr;
+    const std::size_t encodedSize = WebPEncodeRGB(rgb.data(), w, h, w * 3, kThumbnailWebPQuality, &encoded);
+    if (encoded != nullptr && encodedSize > 0) {
+      writeFile(*cachePath, encoded, encodedSize);
+      WebPFree(encoded);
+    }
+  }
+
+  result.rgba = std::move(pixels);
+  result.width = w;
+  result.height = h;
+  pushResult(std::move(result));
 }

@@ -30,8 +30,14 @@ pub const scene_ids = seat_count * canvas_scenes;
 const upload_bytes = 2 << 20;
 const epoch_limit_ns = 1000 * std.time.ns_per_s;
 const sides = [4]u32{ 128, 256, 512, 1024 };
+const copy_capacity = 16;
+comptime {
+    const levels = 1 + std.math.log2_int(u32, sides[sides.len - 1]);
+    std.debug.assert(levels + 3 <= copy_capacity);
+}
 const depths = [4]u16{ 64, 64, 16, 8 };
 pub const empty: u8 = 0xff;
+pub const repeat_class: u8 = 0xfe;
 pub const surface_class: u8 = 0xfd;
 pub const external_class: u8 = 0xfc;
 const path_chunks = 2;
@@ -151,6 +157,10 @@ pub const Textures = struct {
         t.slots[p.texture].used = t.frame;
         p.used = t.frame;
         return p.*;
+    }
+
+    pub fn repeats(t: *const Textures, texture: u8) bool {
+        return t.slots[texture].class == repeat_class;
     }
 
     pub fn start(t: *Textures) void {
@@ -498,6 +508,7 @@ pub const Textures = struct {
     ) !void {
         if (comptime !features.active.surfaces) return;
         if (pixels.format != .rgba8) return;
+        if (opts.repeat and opts.streaming) return;
         if (!surf.validateDimensions(pixels.width, pixels.height, max_dim)) return;
         const need = surf.expectedRgbaBytes(pixels.width, pixels.height);
         if (pixels.bytes.len < need) return;
@@ -536,7 +547,7 @@ pub const Textures = struct {
             if (slots.class == empty) break @intCast(at);
         } else return;
         const layers: u16 = if (opts.streaming and opts.double_buffered) 2 else 1;
-        t.slots[idx].class = surface_class;
+        t.slots[idx].class = if (opts.repeat) repeat_class else surface_class;
         t.slots[idx].layers = layers;
         t.slots[idx].count = layers;
         t.slots[idx].live = layers;
@@ -615,7 +626,7 @@ pub const Textures = struct {
     pub fn drop(t: *Textures, key: []const u8) void {
         const entry = t.pictures.fetchRemove(key) orelse return;
         const class = t.slots[entry.value.texture].class;
-        if (class == surface_class or class == external_class) {
+        if (isSurface(class) or class == external_class) {
             t.clear(entry.value.texture);
         } else {
             t.give(entry.value.texture, entry.value.layer);
@@ -666,6 +677,14 @@ pub fn isBucketPicture(class: u8) bool {
     return class >= pictures and class < external_class;
 }
 
+pub fn isSurface(class: u8) bool {
+    return class == surface_class or class == repeat_class;
+}
+
+pub fn mipSide(side: i32, exact: bool) i32 {
+    return if (exact) @max(1, @divTrunc(side, 2)) else @divTrunc(side + 1, 2);
+}
+
 pub fn weight(slots: Slots) u64 {
     if (slots.class >= external_class) return 0;
     const k = chunk(slots.class);
@@ -678,6 +697,97 @@ fn levelBytes(block: bool, width: u32, height: u32, level: usize) u32 {
     const shift: u5 = @intCast(level);
     if (block) return blocks(width >> shift) * blocks(height >> shift) * 16;
     return @max(1, width >> shift) * @max(1, height >> shift) * 4;
+}
+
+const Copies = [copy_capacity]vk.VkBufferImageCopy;
+
+fn padPicture(u: Upload, class: u8, regions: *Copies) u32 {
+    var n: u32 = u.levels;
+    if (u.key == null or !isBucketPicture(class) or u.x != 0 or u.y != 0) return n;
+    const k = chunk(class);
+    if (k.block or k.format != vk.VK_FORMAT_R8G8B8A8_UNORM) return n;
+    if (n == 0 or n + 3 > regions.len or u.width == 0 or u.height == 0) return n;
+    if (u.width > k.side or u.height > k.side) return n;
+    const stride = if (u.row == 0) u.width * 4 else u.row;
+    if (stride % 4 != 0 or stride < u.width * 4) return n;
+    const edges = [_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } };
+    for (edges) |edge| {
+        const right, const bottom = edge;
+        if ((right and u.width >= k.side) or (bottom and u.height >= k.side)) continue;
+        var copy = regions[0];
+        copy.bufferRowLength = stride / 4;
+        if (right) {
+            copy.bufferOffset += (u.width - 1) * 4;
+            copy.imageOffset.x = @intCast(u.width);
+            copy.imageExtent.width = 1;
+        }
+        if (bottom) {
+            copy.bufferOffset += @as(u64, u.height - 1) * stride;
+            copy.imageOffset.y = @intCast(u.height);
+            copy.imageExtent.height = 1;
+        }
+        regions[n] = copy;
+        n += 1;
+    }
+    return n;
+}
+
+test "bucket edges copy only the last RGBA texels and leave mip regions intact" {
+    var copies: Copies = undefined;
+    const cases = [_][4]u32{
+        .{ 1, 1, 0, 3 }, .{ 5, 3, 28, 3 }, .{ 1, 1024, 4, 1 }, .{ 1024, 1, 4096, 1 },
+        .{ 1024, 1024, 4096, 0 }, .{ 1023, 1021, 4092, 3 },
+    };
+    for (cases) |case| {
+        const w, const h, const row, const extra = case;
+        const levels: u8 = if (w == 1023) 11 else 1;
+        const u: Upload = .{
+            .texture = 2, .layer = 3, .width = w, .height = h,
+            .levels = levels, .row = row, .key = "picture",
+        };
+        copies[0] = .{
+            .bufferOffset = 32, .bufferRowLength = row / 4,
+            .imageSubresource = targets.sublayers(0, 3, 1),
+            .imageExtent = .{ .width = w, .height = h, .depth = 1 },
+        };
+        for (copies[1..levels], 1..) |*mip, i| mip.bufferOffset = i * 65536;
+        const n = padPicture(u, pictures + 3, &copies);
+        try std.testing.expectEqual(levels + extra, n);
+        for (copies[1..levels], 1..) |mip, i| {
+            try std.testing.expectEqual(i * 65536, mip.bufferOffset);
+        }
+        const stride = if (row == 0) w * 4 else row;
+        var covered: u8 = 0;
+        for (copies[levels..n]) |r| {
+            try std.testing.expectEqual(0, r.imageSubresource.mipLevel);
+            try std.testing.expectEqual(3, r.imageSubresource.baseArrayLayer);
+            try std.testing.expectEqual(stride / 4, r.bufferRowLength);
+            const x: u32 = @intCast(r.imageOffset.x);
+            const y: u32 = @intCast(r.imageOffset.y);
+            try std.testing.expect((x == 0 or x == w) and (y == 0 or y == h));
+            try std.testing.expect(x < 1024 and y < 1024 and x + y > 0);
+            try std.testing.expectEqual(if (x == 0) w else 1, r.imageExtent.width);
+            try std.testing.expectEqual(if (y == 0) h else 1, r.imageExtent.height);
+            const bit: u8 = if (x == 0) 1 else if (y == 0) 2 else 4;
+            try std.testing.expect(covered & bit == 0);
+            covered |= bit;
+            const last = r.bufferOffset + (r.imageExtent.height - 1) * stride +
+                (r.imageExtent.width - 1) * 4;
+            try std.testing.expectEqual(32 + (h - 1) * stride + (w - 1) * 4, last);
+        }
+    }
+}
+
+test "bucket padding excludes glyphs, paths, compressed and exact images" {
+    var copies: Copies = undefined;
+    var u: Upload = .{
+        .texture = 0, .layer = 0, .width = 4, .height = 4, .row = 16, .key = "image",
+    };
+    const bc7 = pictures + 2 * sides.len;
+    const skip = [_]u8{ glyphs, color_glyphs, paths, bc7, bc7 + 4, surface_class, repeat_class };
+    for (skip) |class| try std.testing.expectEqual(1, padPicture(u, class, &copies));
+    u.key = null;
+    try std.testing.expectEqual(1, padPicture(u, pictures, &copies));
 }
 
 pub fn cleared(blended: bool, background: zui.Color) [4]f32 {
@@ -1231,7 +1341,7 @@ pub const Canvas = struct {
             return;
         }
         const class = c.atlas.held[u.texture];
-        if (class == surface_class) {
+        if (isSurface(class)) {
             const span = try c.target.reserve(u.bytes.len, 16);
             @memcpy(span.bytes[0..u.bytes.len], u.bytes);
             const region = vk.VkBufferImageCopy{
@@ -1243,12 +1353,13 @@ pub const Canvas = struct {
             };
             const buffer = try c.target.commands();
             d.vkCmdCopyBufferToImage(buffer, span.buffer, image.handle, write_layout, 1, &region);
+            if (class == repeat_class) try c.mips(image, u);
             return;
         }
         const k = chunk(class);
         const span = try c.target.reserve(u.bytes.len, 16);
         @memcpy(span.bytes[0..u.bytes.len], u.bytes);
-        var regions: [16]vk.VkBufferImageCopy = undefined;
+        var regions: Copies = undefined;
         var offset = span.offset;
         for (regions[0..u.levels], 0..) |*region, level| {
             const shift: u5 = @intCast(level);
@@ -1270,7 +1381,8 @@ pub const Canvas = struct {
         }
         const buffer = try c.target.commands();
         const handle = image.handle;
-        d.vkCmdCopyBufferToImage(buffer, span.buffer, handle, write_layout, u.levels, &regions);
+        const count = padPicture(u, class, &regions);
+        d.vkCmdCopyBufferToImage(buffer, span.buffer, handle, write_layout, count, &regions);
         if (u.key != null and !k.block) try c.mips(image, u);
     }
 
@@ -1282,11 +1394,12 @@ pub const Canvas = struct {
         const shift: u5 = @intCast(u.levels - 1);
         const top = [2]u32{ u.width >> shift, u.height >> shift };
         var size = [2]i32{ @intCast(@max(1, top[0])), @intCast(@max(1, top[1])) };
+        const exact = c.atlas.held[u.texture] == repeat_class;
         for (u.levels..image.levels) |level| {
             const above = level - 1;
             const range = targets.subrange(above, 1, u.layer, 1);
             try t.barrier(image.handle, range, write_layout, source_layout);
-            const next = [2]i32{ @divTrunc(size[0] + 1, 2), @divTrunc(size[1] + 1, 2) };
+            const next = [2]i32{ mipSide(size[0], exact), mipSide(size[1], exact) };
             const blit = vk.VkImageBlit{
                 .srcSubresource = targets.sublayers(above, u.layer, 1),
                 .srcOffsets = .{ corner, .{ .x = size[0], .y = size[1], .z = 1 } },
@@ -1310,17 +1423,19 @@ pub const Canvas = struct {
         }
         try t.move(&c.atlas.blank, read_layout);
         if (!c.stale and c.version == c.atlas.version) return;
-        c.version = c.atlas.version;
         var handles: [pipes.stores]vk.VkBuffer = undefined;
         for (&handles, c.stores) |*buffer, store| buffer.* = store.buffer.handle;
         var views: [pipes.arrays]vk.VkImageView = undefined;
-        for (&views, c.atlas.arrays) |*view, image| {
+        var wrapped: [pipes.arrays]bool = undefined;
+        for (&views, &wrapped, c.atlas.arrays, c.atlas.held) |*view, *wrap, image, class| {
             view.* = if (image.handle != null) image.view else c.atlas.blank.view;
+            wrap.* = class == repeat_class;
         }
         try t.hold(1);
-        const set = try c.pipelines.mainSet(handles, views);
+        const set = try c.pipelines.mainSet(handles, views, wrapped);
         if (c.set != null) t.retire(.{ .set = c.set });
         c.set = set;
+        c.version = c.atlas.version;
         c.stale = false;
     }
 
@@ -1754,4 +1869,48 @@ pub fn texelBytes(class: u8) u32 {
 
 fn pixel(value: f32) i32 {
     return @intFromFloat(std.math.clamp(value, -1 << 20, 1 << 20));
+}
+
+test "a failed descriptor replacement never validates the old atlas set" {
+    const Fake = struct {
+        var attempts: usize = 0;
+        fn allocate(
+            _: vk.VkDevice,
+            _: [*c]const vk.VkDescriptorSetAllocateInfo,
+            out: [*c]vk.VkDescriptorSet,
+        ) callconv(.c) vk.VkResult {
+            attempts += 1;
+            if (attempts == 1) return vk.VK_ERROR_OUT_OF_POOL_MEMORY;
+            out[0] = @ptrFromInt(2);
+            return vk.VK_SUCCESS;
+        }
+        fn update(
+            _: vk.VkDevice, _: u32, _: [*c]const vk.VkWriteDescriptorSet,
+            _: u32, _: [*c]const vk.VkCopyDescriptorSet,
+        ) callconv(.c) void {}
+    };
+    var device: gpu.Device = undefined;
+    device.handle = null;
+    device.d.vkAllocateDescriptorSets = &Fake.allocate;
+    device.d.vkUpdateDescriptorSets = &Fake.update;
+    var pipelines: pipes.Pipelines = .{ .device = &device };
+    var t: targets.Target = .{ .device = &device, .width = 1, .height = 1, .recording = true };
+    defer t.slots[0].retired.deinit(std.heap.c_allocator);
+    var atlas: Atlas = .{
+        .device = &device, .gpa = std.testing.allocator, .textures = undefined, .version = 2,
+    };
+    atlas.blank.layout = read_layout;
+    var c: Canvas = .{
+        .gpa = std.testing.allocator, .target = &t, .atlas = &atlas, .pipelines = &pipelines,
+        .size = .{ .width = 1, .height = 1, .scale = 1 },
+        .version = 1, .stale = false, .set = @ptrFromInt(1),
+    };
+    try std.testing.expectError(error.VulkanFailed, c.bind());
+    try std.testing.expectEqual(1, c.version);
+    try std.testing.expectEqual(0, t.slots[0].retired.items.len);
+    try c.bind();
+    try std.testing.expectEqual(2, Fake.attempts);
+    try std.testing.expectEqual(2, c.version);
+    try std.testing.expectEqual(2, @intFromPtr(c.set.?));
+    try std.testing.expectEqual(1, @intFromPtr(t.slots[0].retired.items[0].set.?));
 }

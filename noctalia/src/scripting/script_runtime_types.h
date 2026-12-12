@@ -168,9 +168,8 @@ namespace scripting {
     std::optional<ScriptLauncherResultSet> launcherResults;
     std::optional<std::string> launcherQuery;
 
-    // Desktop-widget fields (the `desktopWidget.*` namespace): the declarative
-    // control tree from desktopWidget.render() plus tick opt-ins.
-    std::optional<ui::UiTreeNode> uiTree;
+    // Declarative tree shared by replay and subscribers, plus tick opt-ins.
+    ui::UiTree uiTree;
     std::optional<bool> wantsSecondTicks;
     std::optional<bool> needsFrameTick;
 
@@ -195,7 +194,7 @@ namespace scripting {
           && !enabled.has_value()
           && !launcherResults.has_value()
           && !launcherQuery.has_value()
-          && !uiTree.has_value()
+          && !uiTree
           && !wantsSecondTicks.has_value()
           && !needsFrameTick.has_value()
           && !requestClose.has_value();

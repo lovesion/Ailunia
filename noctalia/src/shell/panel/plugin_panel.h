@@ -82,6 +82,7 @@ public:
   std::string_view panelLayerToken() const override { return m_shellConfig.layer; }
   bool isPersistent() const noexcept override { return m_persistent; }
   PanelPlacement panelPlacement() const noexcept override { return m_shellConfig.placement; }
+  bool inheritsBarBackgroundOpacity() const noexcept override { return false; }
   std::string panelScreenPosition() const override { return m_shellConfig.position; }
   bool panelOpenNearClick() const override { return m_shellConfig.openNearClick; }
   [[nodiscard]] InputArea* takePendingFocusArea() override { return std::exchange(m_pendingFocusArea, nullptr); }
@@ -143,7 +144,7 @@ private:
   InputArea* m_pendingFocusArea = nullptr;
   ui::UiTreeReconciler m_reconciler;
   std::unique_ptr<ContextMenuPopup> m_contextMenuPopup;
-  std::optional<ui::UiTreeNode> m_tree;
+  ui::UiTree m_tree;
   bool m_treeDirty = false;
   bool m_wantsSecondTicks = false;
   bool m_needsFrameTick = false;

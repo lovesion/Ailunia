@@ -15,7 +15,9 @@ public:
   void setBlurIntensity(float v) noexcept;
   void setTintIntensity(float v) noexcept;
   void setTintColor(float r, float g, float b) noexcept;
-  void setWallpaperState(TextureId tex, float imgW, float imgH, WallpaperFillMode fillMode);
+  void setWallpaperState(
+      TextureId tex, float imgW, float imgH, WallpaperFillMode fillMode, const WallpaperSpanParams& span = {}
+  );
   void onGpuResourcesInvalidated();
   void prepareForGraphicsReset() noexcept;
   void restoreAfterGraphicsReset();

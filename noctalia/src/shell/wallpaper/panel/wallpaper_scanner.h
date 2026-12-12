@@ -1,16 +1,14 @@
 #pragma once
 
+#include "core/demand_queue.h"
 #include "core/poll_source.h"
 
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -82,22 +80,10 @@ private:
     }
   };
 
-  struct Job {
-    std::string dir;
-    bool flatten = false;
-    std::filesystem::file_time_type dirMtime;
-  };
-
-  void workerLoop();
   void signalMain();
 
   int m_eventFd = -1;
-  std::thread m_worker;
-  std::atomic<bool> m_shutdown{false};
-
-  std::mutex m_queueMutex;
-  std::condition_variable m_queueCv;
-  std::deque<Job> m_jobQueue;
+  DemandQueue m_scans{"ail-wall-scan", 1};
 
   std::mutex m_resultMutex;
   std::deque<WallpaperScanResult> m_results;

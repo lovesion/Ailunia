@@ -1,0 +1,143 @@
+diff --git a/third_party/zui/src/atlas.zig b/third_party/zui/src/atlas.zig
+index 7af419e3d8095ec5cc1dc3b598fd246ad21bb932..dde5903efd14b3ef8c4328704631c3c6dd236c42 100644
+--- a/third_party/zui/src/atlas.zig
++++ b/third_party/zui/src/atlas.zig
+@@ -69,10 +69,18 @@ pub const Atlas = struct {
+     pub fn unseat(a: *Atlas, at: u3, t: *targets.Target) void {
+         const first = @as(usize, at) * canvas.canvas_scenes;
+         for (a.textures.builds[first..][0..canvas.canvas_scenes]) |*build| build.* += 1;
++        var released = false;
++        for (&a.textures.slots) |*slots| {
++            if (slots.class != canvas.paths) continue;
++            const seen = slots.seen[first..][0..canvas.canvas_scenes];
++            for (seen) |mark| released = released or mark != 0;
++            @memset(seen, 0);
++        }
+         a.seats &= ~(@as(u8, 1) << at);
+         a.seated[at] = null;
+         for (a.parked.items) |*p| p.marks[at] = null;
+         a.disown(t);
++        if (released) a.trim();
+     }
+
+     pub fn own(a: *Atlas, t: *targets.Target) !void {
+@@ -375,6 +383,33 @@ test "trim frees an atlas image only after the fence of every seated canvas sign
+     try std.testing.expectEqual(0, a.parked.items.len);
+ }
+
++test "a departing canvas releases its last path without unpinning another canvas" {
++    var device: gpu.Device = undefined;
++    var first: targets.Target = .{ .device = &device, .width = 8, .height = 8 };
++    var second: targets.Target = .{ .device = &device, .width = 8, .height = 8 };
++    const textures = try canvas.Textures.init(std.testing.allocator);
++    var a: Atlas = .{ .gpa = std.testing.allocator, .device = &device, .textures = textures };
++    defer a.textures.deinit();
++    defer a.parked.deinit(a.gpa);
++    const left = a.seat(&first).?;
++    const right = a.seat(&second).?;
++    const t = &a.textures;
++    const shared = t.page(canvas.paths).?.texture;
++    const extra = while (true) {
++        const spot = t.page(canvas.paths).?;
++        if (spot.texture != shared) break spot.texture;
++    };
++    t.hold(shared, 0);
++    t.hold(shared, 4);
++    t.hold(extra, 7);
++    t.builds[7] -= 1;
++    a.unseat(right, &second);
++    try std.testing.expectEqual(canvas.empty, t.slots[extra].class);
++    try std.testing.expectEqual(canvas.paths, t.slots[shared].class);
++    a.unseat(left, &first);
++    try std.testing.expectEqual(canvas.empty, t.slots[shared].class);
++}
++
+ test "two canvases keep a picture in use while either current build shows it" {
+     var t = try canvas.Textures.init(std.testing.allocator);
+     defer t.deinit();
+diff --git a/third_party/zui/src/canvas.zig b/third_party/zui/src/canvas.zig
+index 5f7e917108ab2d89d9755e115896200a2b10da6b..3ed13ee97211a1624df68f1e1470c36088a736a7 100644
+--- a/third_party/zui/src/canvas.zig
++++ b/third_party/zui/src/canvas.zig
+@@ -270,7 +270,7 @@ pub const Textures = struct {
+         if (shelf.place == null or shelf.y + mask.height + 1 > side) {
+             const place = while (true) {
+                 if (t.page(paths)) |found| break found;
+-                if (!t.evict() and !t.retire()) return null;
++                if (t.evict() == null and !t.retire()) return null;
+                 shelf.* = .{};
+             };
+             shelf.* = .{ .place = place };
+@@ -316,8 +316,10 @@ pub const Textures = struct {
+             return .{ .texture = @intCast(index), .layer = layer };
+         }
+         const path_cap: usize = if (free_slots > 8) max_path_chunks else path_chunks;
+-        if (class == paths and held >= path_cap and spare == null) return null;
+-        const index = spare orelse open orelse return null;
++        const grow = class == paths and spare == null;
++        const reused = if (grow and held >= path_chunks) t.evict() else null;
++        if (grow and held >= path_cap and reused == null) return null;
++        const index = spare orelse reused orelse open orelse return null;
+         const slots = &t.slots[index];
+         if (spare == null) slots.layers = t.depth(class);
+         slots.free.ensureTotalCapacity(t.gpa, slots.layers) catch return null;
+@@ -384,7 +386,7 @@ pub const Textures = struct {
+         t.uploads.shrinkRetainingCapacity(kept);
+     }
+
+-    fn evict(t: *Textures) bool {
++    fn evict(t: *Textures) ?usize {
+         for (t.slots, 0..) |slots, index| {
+             if (slots.class != paths or t.inUse(slots.seen, 1)) continue;
+             var entries = t.paths.iterator();
+@@ -392,9 +394,9 @@ pub const Textures = struct {
+                 if (e.value_ptr.texture == index) t.paths.removeByPtr(e.key_ptr);
+             }
+             t.clear(@intCast(index));
+-            return true;
++            return index;
+         }
+-        return false;
++        return null;
+     }
+
+     fn retire(t: *Textures) bool {
+@@ -414,7 +416,7 @@ pub const Textures = struct {
+     }
+
+     pub fn sweep(t: *Textures) void {
+-        while (t.evict()) {}
++        while (t.evict() != null) {}
+         if (t.shelf.place) |place| {
+             if (t.slots[place.texture].class == empty) t.shelf = .{};
+         }
+diff --git a/third_party/zui/src/canvas_test.zig b/third_party/zui/src/canvas_test.zig
+index d62e73701fd2c8e541d7655601a3faea7cd98be4..6562e42a446eb0abaac6679962309cabc110a357 100644
+--- a/third_party/zui/src/canvas_test.zig
++++ b/third_party/zui/src/canvas_test.zig
+@@ -433,6 +433,25 @@ test "an atlas of an owned canvas gives each chunk the full class depth at once"
+     try std.testing.expectEqual(chunk(glyphs).layers, t.depth(glyphs));
+ }
+
++test "path pages reuse unreferenced chunks and preserve the previous frame" {
++    var t = try Textures.init(std.testing.allocator);
++    defer t.deinit();
++    var previous: ?u8 = null;
++    for (0..48) |_| {
++        t.builds[0] += 1;
++        const page = t.page(paths) orelse return error.TestUnexpectedResult;
++        if (previous) |last| {
++            try std.testing.expectEqual(paths, t.slots[last].class);
++            if (page.layer == 0) try std.testing.expect(page.texture != last);
++        }
++        t.hold(page.texture, 0);
++        previous = page.texture;
++        var chunks: usize = 0;
++        for (t.slots) |slot| chunks += @intFromBool(slot.class == paths);
++        try std.testing.expect(chunks <= 2);
++    }
++}
++
+ test "a new path gets a spot when paths still in use keep every path chunk busy" {
+     var t = try Textures.init(std.testing.allocator);
+     defer t.deinit();

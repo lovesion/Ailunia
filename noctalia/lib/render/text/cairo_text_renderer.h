@@ -3,6 +3,7 @@
 #include "render/core/mat3.h"
 #include "render/core/renderer.h"
 #include "render/core/texture_handle.h"
+#include "render/text/glyph_atlas.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -101,6 +102,8 @@ public:
   );
 
 private:
+  friend class CairoTextRendererTestAccess;
+
   struct CacheKey {
     std::string text;
     TextFont font;
@@ -138,6 +141,21 @@ private:
   struct MetricsKeyHash {
     std::size_t operator()(const MetricsKey& k) const noexcept;
   };
+  static MetricsKey metricsKey(
+      float contentScale, std::string_view text, float fontSize, const TextFont& font, float maxWidth, int maxLines,
+      TextAlign align, TextEllipsize ellipsize, bool useMarkup
+  );
+
+  // Relative quads are valid only in the current atlas. An empty batch map
+  // records a color run that must use the existing whole-string texture path.
+  using GlyphBatches = std::unordered_map<std::uint32_t, std::vector<GlyphAtlasQuad>>;
+  using RunLru = std::list<const MetricsKey*>;
+  struct GlyphRun {
+    GlyphBatches batches;
+    RunLru::iterator lru;
+  };
+  void rememberGlyphRun(MetricsKey key, GlyphBatches batches);
+  void clearGlyphAtlas() noexcept;
 
   // Color- and text-independent key for measureFont(), which derives font
   // metrics from a font at a given size/scale. measureFont()
@@ -186,8 +204,9 @@ private:
     int y = 0;
     int width = 0;
     int height = 0;
-    float bearingX = 0.0F;
-    float bearingY = 0.0F;
+    // The same raster can be displayed at different logical scales.
+    float bearingXPx = 0.0F;
+    float bearingYPx = 0.0F;
   };
 
   struct CacheEntry {
@@ -223,8 +242,8 @@ private:
   // Draws the layout as zui glyph-atlas quads when the backend supports it.
   // Returns false when the caller must fall back to the whole-string texture.
   bool drawWithGlyphAtlas(
-      float contentScale, float x, float baselineY, std::string_view text, float fontSize, const Color& color,
-      const Mat3& transform, const TextFont& font, float maxWidth, int maxLines, TextAlign align,
+      GlyphAtlasBackend& atlas, float contentScale, float x, float baselineY, std::string_view text, float fontSize,
+      const Color& color, const Mat3& transform, const TextFont& font, float maxWidth, int maxLines, TextAlign align,
       TextEllipsize ellipsize, bool useMarkup
   );
   // Extract logical metrics from a laid-out PangoLayout, dividing by PANGO_SCALE and by scale.
@@ -259,8 +278,16 @@ private:
 
   MetricsMap m_metricsCache;
   mutable FontMetricsMap m_fontMetricsCache;
+  std::uint64_t m_glyphAtlasGeneration = 0;
   std::unordered_map<GlyphAtlasKey, GlyphAtlasEntry, GlyphAtlasKeyHash> m_glyphAtlasCache;
+  std::unordered_map<MetricsKey, GlyphRun, MetricsKeyHash> m_glyphRuns;
+  RunLru m_runLru;
 
+  // Keep short labels only. Bound both variable-size parts, including vector
+  // capacity. No PangoLayout, font handle, or raster data is retained here.
+  static constexpr std::size_t kMaxGlyphRuns = 128;
+  static constexpr std::size_t kMaxRunKeyBytes = 192;
+  static constexpr std::size_t kMaxRunQuads = 32;
   static constexpr std::size_t kMaxCacheEntries = 512;
   static constexpr std::size_t kMaxCacheBytes = 32 * 1024 * 1024;
   static constexpr std::size_t kMaxMetricsEntries = 1024;

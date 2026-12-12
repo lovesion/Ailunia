@@ -800,6 +800,10 @@ void WeatherTab::showLocationPrompt(bool show) {
 }
 
 void WeatherTab::onClose() {
+  // A panel can be replaced mid-slide. Its animation manager cancels all
+  // callbacks before onClose, so completion cannot reset our local state.
+  cancelForecastSlide();
+  m_forecastRowsContainer = nullptr;
   m_rootLayout = nullptr;
   m_leftColumn = nullptr;
   m_currentCard = nullptr;

@@ -1,5 +1,4 @@
 #include "shell/control_center/control_center_panel.h"
-#include "shell/panel/panel_surface_style.h"
 
 #include "compositors/compositor_platform.h"
 #include "config/config_service.h"
@@ -97,12 +96,6 @@ PanelPlacement ControlCenterPanel::panelPlacement() const noexcept {
   return m_config == nullptr ? PanelPlacement::Attached : m_config->config().shell.panel.controlCenterPlacement;
 }
 
-float ControlCenterPanel::attachedBackgroundOpacityOverride() const noexcept {
-  // Keep the full panel readable when its host bar is transparent. The user's
-  // Solid, Soft and Glass panel setting applies in both placements.
-  return shell::panel_surface::backgroundOpacity(m_config);
-}
-
 bool ControlCenterPanel::dismissTransientUi() {
   const std::size_t activeIdx = tabIndex(m_activeTab);
   return m_tabs[activeIdx] != nullptr && m_tabs[activeIdx]->dismissTransientUi();
@@ -117,6 +110,7 @@ void ControlCenterPanel::create() {
   for (auto& tab : m_tabs) {
     tab->setContentScale(scale);
     tab->setPanelCardOpacity(panelCardOpacity());
+    tab->onPanelOpen();
   }
 
   auto rootLayout = ui::row({
@@ -277,15 +271,6 @@ void ControlCenterPanel::create() {
       .gap = Style::spaceSm * scale,
   });
 
-  for (std::size_t i = 0; i < kTabCount; ++i) {
-    auto actions = m_tabs[i]->createHeaderActions();
-    m_tabHeaderActions[i] = actions.get();
-    if (actions != nullptr) {
-      actions->setVisible(false);
-      m_contentHeaderActions->addChild(std::move(actions));
-    }
-  }
-
   if (Style::closeButtonsEnabled()) {
     m_contentHeaderActions->addChild(
         ui::button({
@@ -308,15 +293,6 @@ void ControlCenterPanel::create() {
       .flexGrow = 1.0F,
   });
 
-  for (std::size_t i = 0; i < kTabCount; ++i) {
-    auto container = m_tabs[i]->create();
-    container->setFlexGrow(1.0F);
-    container->setParticipatesInLayout(false);
-    container->setVisible(false);
-    m_tabContainers[i] = container.get();
-    m_tabBodies->addChild(std::move(container));
-  }
-
   content->addChild(std::move(bodies));
   rootLayout->addChild(std::move(content));
   setRoot(std::move(rootLayout));
@@ -325,9 +301,33 @@ void ControlCenterPanel::create() {
     root()->setAnimationManager(m_animations);
   }
 
-  syncTabVisibility();
+  // PanelManager calls onOpen with the requested section before the first layout.
+  // Activating Home here would also start its clock and media refresh on direct opens.
   m_firstOpenAfterCreate = true;
-  selectTab(m_activeTab);
+}
+
+void ControlCenterPanel::ensureActiveTabView(Renderer& renderer) {
+  const auto idx = tabIndex(m_activeTab);
+  if (m_tabContainers[idx] != nullptr) {
+    return;
+  }
+
+  // Only build scene nodes in layout. Retain visited views until panel close so switching
+  // preserves input, scroll positions and the outgoing side of a transition.
+  auto& tab = *m_tabs[idx];
+  if (auto actions = tab.createHeaderActions()) {
+    m_tabHeaderActions[idx] = actions.get();
+    // Other tabs' actions are hidden. Keep the shared close button last.
+    m_contentHeaderActions->insertChildAt(0, std::move(actions));
+  }
+  auto container = tab.create();
+  container->setFlexGrow(1.0F);
+  container->setParticipatesInLayout(false);
+  m_tabContainers[idx] = container.get();
+  m_tabBodies->addChild(std::move(container));
+  tab.setActive(true);
+  // This frame's update ran before the view existed. Seed the controls before measuring them.
+  tab.update(renderer);
 }
 
 void ControlCenterPanel::onPanelCardOpacityChanged(float opacity) {
@@ -346,6 +346,7 @@ void ControlCenterPanel::doLayout(Renderer& renderer, float width, float height)
     return;
   }
 
+  ensureActiveTabView(renderer);
   if (!m_compact && m_showSidebar) {
     layoutFullSidebarWidth(renderer);
   }
@@ -405,18 +406,19 @@ void ControlCenterPanel::doLayout(Renderer& renderer, float width, float height)
 void ControlCenterPanel::doUpdate(Renderer& renderer) {
   if (!isTabFeatureAvailable(m_activeTab) || (!m_activeTabForced && !isTabVisible(m_activeTab))) {
     selectTab(firstVisibleTab());
+    PanelManager::instance().requestLayout();
   } else {
     syncTabVisibility();
   }
   const std::size_t activeIdx = tabIndex(m_activeTab);
-  if (m_tabs[activeIdx] != nullptr) {
+  if (m_tabContainers[activeIdx] != nullptr) {
     m_tabs[activeIdx]->update(renderer);
   }
 }
 
 void ControlCenterPanel::onFrameTick(float deltaMs, Renderer& renderer) {
   const std::size_t activeIdx = tabIndex(m_activeTab);
-  if (m_tabs[activeIdx] != nullptr) {
+  if (m_tabContainers[activeIdx] != nullptr) {
     m_tabs[activeIdx]->onFrameTick(deltaMs, renderer);
   }
 }
@@ -601,7 +603,11 @@ void ControlCenterPanel::syncTabVisibility() {
       m_tabButtons[idx]->setVisible(visible);
     }
     if (!visible) {
-      if (m_tabContainers[idx] != nullptr) {
+      // A deep link may have opened a tab that is not in the sidebar. Keep
+      // its body until the transition finishes moving the next body into view.
+      const bool slidingOut = m_tabTransitionActive && meta.id == m_tabTransitionOutgoing
+          && isTabFeatureAvailable(meta.id);
+      if (!slidingOut && m_tabContainers[idx] != nullptr) {
         m_tabContainers[idx]->setVisible(false);
       }
       if (m_tabHeaderActions[idx] != nullptr) {
@@ -615,7 +621,7 @@ void ControlCenterPanel::updateTabChrome(TabId tab) {
   for (const auto& meta : kTabs) {
     const std::size_t idx = tabIndex(meta.id);
     const bool tabEnabled = isTabShown(meta.id);
-    if (m_tabs[idx] != nullptr) {
+    if (m_tabContainers[idx] != nullptr) {
       m_tabs[idx]->setActive(tabEnabled && meta.id == tab);
     }
     if (m_tabButtons[idx] != nullptr) {
@@ -735,7 +741,7 @@ void ControlCenterPanel::startTabTransition(TabId from, TabId to) {
 
   for (const auto& meta : kTabs) {
     const std::size_t idx = tabIndex(meta.id);
-    if (m_tabContainers[idx] == nullptr || !isTabVisible(meta.id)) {
+    if (m_tabContainers[idx] == nullptr) {
       continue;
     }
     const bool show = meta.id == from || meta.id == to;
@@ -835,7 +841,11 @@ void ControlCenterPanel::selectTab(TabId tab, bool animated) {
   }
   m_activeTabForced = !isTabVisible(tab);
 
-  const TabId previousTab = m_activeTab;
+  // Several input events can arrive before the next layout. Animate from the last
+  // visible view, never from an intermediate selection that has no nodes yet.
+  const TabId previousTab = m_tabTransitionActive && m_tabContainers[tabIndex(m_activeTab)] == nullptr
+      ? m_tabTransitionOutgoing
+      : m_activeTab;
   const bool tabChanged = tab != previousTab;
 
   if (m_tabTransitionAnimId != 0 && m_animations != nullptr) {
@@ -851,7 +861,7 @@ void ControlCenterPanel::selectTab(TabId tab, bool animated) {
 
   updateTabChrome(tab);
 
-  if (tabChanged && animated && m_animations != nullptr && m_tabBodies != nullptr) {
+  if (tabChanged && animated && m_animations != nullptr && m_tabContainers[tabIndex(previousTab)] != nullptr) {
     startTabTransition(previousTab, tab);
   } else {
     m_tabTransitionActive = false;
@@ -872,13 +882,14 @@ void ControlCenterPanel::scheduleMprisRefreshFor(TabId tab) {
     return;
   }
 
-  m_lastMprisRefreshAt = now;
   m_mprisRefreshScheduled = true;
   DeferredCall::callLater([this] {
     m_mprisRefreshScheduled = false;
-    if (m_mpris == nullptr || !PanelManager::instance().isOpenPanel("control-center")) {
+    if (m_mpris == nullptr || !PanelManager::instance().isOpenPanel("control-center")
+        || (m_activeTab != TabId::Home && m_activeTab != TabId::Media)) {
       return;
     }
+    m_lastMprisRefreshAt = std::chrono::steady_clock::now();
     m_mpris->refreshPlayers();
     PanelManager::instance().requestUpdateOnly();
     PanelManager::instance().requestRedraw();

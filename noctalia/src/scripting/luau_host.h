@@ -4,6 +4,7 @@
 #include "scripting/plugin_layer_config.h"
 #include "scripting/script_arg.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -74,11 +75,15 @@ public:
 
   // Convenience: loadString + run.
   bool exec(std::string_view chunkName, std::string_view source) { return loadString(chunkName, source) && run(); }
-  // Absolute canonical paths of the modules require() has successfully loaded in
-  // this VM, in sorted order. Grows as callbacks require lazily, so consumers that
-  // watch these files must re-read after every call, not only after load.
-  std::vector<std::filesystem::path> loadedModulePaths() const;
-  std::size_t loadedModuleCount() const noexcept { return m_modulePaths.size(); }
+  // Only successful require() calls enter this set. A callback may load
+  // another module after startup. Keep the revision of the bytes compiled.
+  struct LoadedModule {
+    std::string path;
+    std::array<unsigned char, 32> digest;
+    bool matchesDisk() const;
+  };
+  std::vector<LoadedModule> loadedModules() const;
+  std::size_t loadedModuleCount() const noexcept { return m_moduleCache.size(); }
   // Message of the most recent failed call/compile, cleared when a call succeeds.
   const std::string& lastError() const noexcept { return m_lastError; }
 
@@ -280,6 +285,8 @@ public:
 
   // Bytes currently allocated by this VM (tracked by the custom allocator).
   std::size_t memoryUsedBytes() const noexcept { return m_memUsed.load(std::memory_order_relaxed); }
+  void collectAfterLoad();
+  void collectWhenIdle();
 
   // Diagnostics: one row per live plugin VM. Aggregate by pluginId to compare the
   // current per-entry VM layout with a shared per-plugin VM layout.
@@ -350,13 +357,16 @@ private:
   HttpStreamEventHandler m_httpStreamEventHandler;
   lua_State* m_mainState = nullptr; // main state, frozen by luaL_sandbox
   lua_State* m_thread = nullptr;    // sandboxed thread; user code runs here
+  std::size_t m_bytesAfterCollection = 0;
+  std::chrono::steady_clock::time_point m_nextIdleCollection{};
   int m_threadRef = -1;             // registry ref pinning m_thread against the GC
-  // ref into the registry, keyed by canonical module path
-  std::unordered_map<std::string, int> m_moduleCache;
+  struct CachedModule {
+    int reference;
+    decltype(LoadedModule::digest) digest;
+  };
+  std::unordered_map<std::string, CachedModule> m_moduleCache;
   // canonical paths currently executing, for cycle detection, innermost last
   std::vector<std::string> m_moduleStack;
-  // canonical paths of successfully loaded modules
-  std::unordered_set<std::string> m_modulePaths;
   std::unordered_set<int> m_asyncCommandCallbackRefs;
   std::unordered_set<int> m_asyncFileCallbackRefs;
   std::unordered_set<int> m_asyncProcessMatchCallbackRefs;

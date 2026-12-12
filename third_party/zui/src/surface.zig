@@ -7,6 +7,7 @@ const features = @import("features.zig");
 pub const SurfaceOptions = struct {
     streaming: bool = false,
     double_buffered: bool = false,
+    repeat: bool = false,
 };
 
 pub const ExternalFormat = enum(u8) {

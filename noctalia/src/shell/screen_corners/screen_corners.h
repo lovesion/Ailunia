@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shell/wayland/layer_surface.h"
+#include "shell/wayland/static_layer_buffer.h"
 
 #include <cstdint>
 #include <memory>
@@ -25,6 +26,7 @@ public:
 
 private:
   struct Corner {
+    StaticLayerBuffer buffer;
     std::unique_ptr<LayerSurface> surface;
     std::unique_ptr<Node> sceneRoot;
     std::uint32_t builtWidth = 0;

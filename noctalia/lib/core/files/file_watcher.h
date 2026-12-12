@@ -46,7 +46,6 @@ private:
   WatchId m_nextId = 1;
   std::unordered_map<WatchId, WatchEntry> m_watches;
   std::unordered_map<int, int> m_dirWdRefCount;
-  std::unordered_map<std::string, int> m_dirToWd;
 };
 
 class FileWatchPollSource final : public PollSource {

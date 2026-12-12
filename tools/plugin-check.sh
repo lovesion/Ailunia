@@ -75,11 +75,18 @@ while IFS=$'\t' read -r kind id plugin path; do
     echo "plugin: $id FAIL (not ok)"
     continue
   fi
-  if grep -E "\[ERR\]|script error|luau.*(error|failed)|no source path" "$run/noctalia.log" \
-      | grep -vE "secret|community_|pipewire|wireplumber" >/dev/null; then
+  # Check the completed capture. Strip console colors without altering the
+  # evidence. An error mentioning a desktop service is still an error.
+  if ! errors=$(LC_ALL=C sed -nE -e $'s/\033\\[[0-9;]*m//g' \
+      -e '/\[ERR\]|script error|luau.*(error|failed)|no source path/p' "$run/noctalia.log"); then
+    fail=$((fail + 1))
+    echo "plugin: $id FAIL (cannot read log)"
+    continue
+  fi
+  if [ -n "$errors" ]; then
     fail=$((fail + 1))
     echo "plugin: $id FAIL (log errors)"
-    grep -E "\[ERR\]|script error|luau.*(error|failed)|no source path" "$run/noctalia.log" | tail -5 >&2
+    printf '%s\n' "$errors" | tail -5 >&2
     continue
   fi
 

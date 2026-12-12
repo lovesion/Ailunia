@@ -3,6 +3,7 @@
 #include "core/files/resource_paths.h"
 #include "core/log.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -160,8 +162,8 @@ const std::unordered_map<std::string, std::string_view> kAliases = {
     return static_cast<char32_t>(codepoint);
   }
 
-  // Calls `add(name, codepoint, category)` for every valid entry of tabler.json.
-  template <class Add> void readTablerCatalog(Add&& add) {
+  // Let the consumer reserve storage before visiting the valid records.
+  template <class Prepare, class Add> void readTablerCatalog(Prepare&& prepare, Add&& add) {
     const std::filesystem::path path = paths::libraryAssetPath("fonts/tabler.json");
     std::ifstream file(path);
     if (!file.is_open()) {
@@ -176,6 +178,7 @@ const std::unordered_map<std::string, std::string_view> kAliases = {
         return;
       }
 
+      prepare(root);
       std::size_t count = 0;
       for (const auto& [name, value] : root.items()) {
         if (!value.is_object()) {
@@ -204,63 +207,108 @@ const std::unordered_map<std::string, std::string_view> kAliases = {
   const std::unordered_map<std::string, GlyphRegistry::TablerGlyphMetadata>& tablerMetadata() {
     static const std::unordered_map<std::string, GlyphRegistry::TablerGlyphMetadata> icons = [] {
       std::unordered_map<std::string, GlyphRegistry::TablerGlyphMetadata> metadata;
-      readTablerCatalog([&metadata](const std::string& name, char32_t codepoint, const std::string& category) {
-        metadata.emplace(name, GlyphRegistry::TablerGlyphMetadata{.codepoint = codepoint, .category = category});
-      });
+      readTablerCatalog(
+          [](const auto&) {},
+          [&metadata](const std::string& name, char32_t codepoint, const std::string& category) {
+            metadata.emplace(name, GlyphRegistry::TablerGlyphMetadata{.codepoint = codepoint, .category = category});
+          }
+      );
       return metadata;
     }();
     return icons;
   }
 
-  const std::unordered_map<std::string, char32_t>& tablerIcons() {
-    static const std::unordered_map<std::string, char32_t> icons = [] {
-      std::unordered_map<std::string, char32_t> flat;
-      readTablerCatalog([&flat](const std::string& name, char32_t codepoint, const std::string& /*category*/) {
-        flat.emplace(name, codepoint);
-      });
-      return flat;
-    }();
+  // The catalog never changes after the first load. Keep just one copy of each
+  // name and use open addressing to avoid per-name allocations and pointer chains.
+  class IconIndex {
+  public:
+    IconIndex() {
+      std::size_t cursor = 0;
+      readTablerCatalog(
+          [this](const nlohmann::json& root) {
+            std::size_t bytes = 0;
+            for (auto it = root.begin(); it != root.end(); ++it) {
+              bytes += it.key().size();
+            }
+            m_names.resize(bytes);
+            // At most two thirds full, even if every alias adds a distinct key.
+            const auto count = root.size() + kAliases.size();
+            m_slots.resize(count + count / 2 + 1);
+          },
+          [this, &cursor](const std::string& name, char32_t cp, const std::string&) {
+            auto* start = m_names.data() + cursor;
+            std::copy(name.begin(), name.end(), start);
+            cursor += name.size();
+            m_slots[position(name)] = {std::string_view(start, name.size()), cp};
+          }
+      );
+      if (m_slots.empty()) {
+        return;
+      }
+
+      // Resolve targets only against native entries before applying aliases.
+      // An alias shadows a colliding native name even if its target is missing.
+      std::vector<Slot> aliases;
+      aliases.reserve(kAliases.size());
+      for (const auto& [name, target] : kAliases) {
+        aliases.push_back({name, lookup(target)});
+      }
+      for (const auto& alias : aliases) {
+        m_slots[position(alias.name)] = alias;
+      }
+    }
+
+    IconIndex(const IconIndex&) = delete;
+    IconIndex& operator=(const IconIndex&) = delete;
+
+    char32_t lookup(std::string_view name) const {
+      return m_slots.empty() ? 0 : m_slots[position(name)].codepoint;
+    }
+
+  private:
+    struct Slot {
+      std::string_view name;
+      char32_t codepoint = 0;
+    };
+
+    std::size_t position(std::string_view name) const {
+      auto i = std::hash<std::string_view>{}(name) % m_slots.size();
+      while (m_slots[i].name.data() != nullptr && m_slots[i].name != name) {
+        if (++i == m_slots.size()) {
+          i = 0;
+        }
+      }
+      return i;
+    }
+
+    // Fixed-size before any views are taken. Alias keys live in kAliases.
+    std::string m_names;
+    std::vector<Slot> m_slots;
+  };
+
+  const IconIndex& tablerIcons() {
+    static const IconIndex icons;
     return icons;
   }
 
 } // namespace
 
 bool GlyphRegistry::contains(std::string_view name) {
-  if (parseCodepointLiteral(name).has_value()) {
-    return true;
-  }
-
-  const auto& tabler = tablerIcons();
-  const std::string key{name};
-  if (const auto alias = kAliases.find(key); alias != kAliases.end()) {
-    return tabler.contains(std::string(alias->second));
-  }
-  return tabler.contains(key);
+  return parseCodepointLiteral(name).has_value() || tablerIcons().lookup(name) != 0;
 }
 
 char32_t GlyphRegistry::lookup(std::string_view name) {
   if (auto codepoint = parseCodepointLiteral(name)) {
     return *codepoint;
   }
-
-  const auto& tabler = tablerIcons();
-  const std::string key{name};
-  if (const auto alias = kAliases.find(key); alias != kAliases.end()) {
-    const auto it = tabler.find(std::string(alias->second));
-    if (it != tabler.end()) {
-      return it->second;
-    }
-
+  if (const auto cp = tablerIcons().lookup(name); cp != 0) {
+    return cp;
+  }
+  if (const auto alias = kAliases.find(std::string(name)); alias != kAliases.end()) {
     kLog.warn("missing Tabler glyph '{}' for alias '{}'", alias->second, name);
-    return kMissingGlyph;
+  } else {
+    kLog.warn("missing glyph: {}", name);
   }
-
-  const auto it = tabler.find(key);
-  if (it != tabler.end()) {
-    return it->second;
-  }
-
-  kLog.warn("missing glyph: {}", name);
   return kMissingGlyph;
 }
 

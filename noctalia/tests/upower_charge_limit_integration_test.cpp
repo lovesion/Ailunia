@@ -1,9 +1,11 @@
 #include "dbus/system_bus.h"
 #include "dbus/upower/upower_service.h"
 #include "i18n/i18n_service.h"
+#include "render/render_target.h"
 #include "shell/control_center/tabs/power_tab.h"
 #include "tests/test_check.h"
 #include "ui/controls/label.h"
+#include "ui/controls/scroll_view.h"
 #include "ui/controls/toggle.h"
 
 #include <chrono>
@@ -13,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <poll.h>
 #include <sdbus-c++/sdbus-c++.h>
 #include <string>
 #include <thread>
@@ -29,11 +32,11 @@ namespace {
   public:
     FakeBattery(
         sdbus::IConnection& connection, std::string path, std::string nativePath, std::string model, bool powerSupply,
-        bool registerChargeMethod, bool unregisterBeforeFirstIntrospection
+        bool registerChargeMethod, bool unregisterBeforeFirstIntrospection, sdbus::IObject*& removeAfterDispatch
     )
         : connection(connection), path(std::move(path)), nativePath(std::move(nativePath)), model(std::move(model)),
           powerSupply(powerSupply), chargeMethodRegistered(registerChargeMethod),
-          unregisterBeforeFirstIntrospection(unregisterBeforeFirstIntrospection) {
+          unregisterBeforeFirstIntrospection(unregisterBeforeFirstIntrospection), removeAfterDispatch(removeAfterDispatch) {
       registerObject();
     }
 
@@ -70,7 +73,10 @@ namespace {
                   supported = thresholdSupported;
                 }
                 if (shouldUnregister) {
-                  object->unregister();
+                  // Don't destroy the active getter and its vtable on the
+                  // D-Bus dispatch stack. The fake will disappear before
+                  // the next request (Introspect) is processed.
+                  removeAfterDispatch = object.get();
                 }
                 return supported;
               }),
@@ -182,6 +188,7 @@ namespace {
     mutable std::mutex stateMutex;
     bool chargeMethodRegistered = true;
     bool unregisterBeforeFirstIntrospection = false;
+    sdbus::IObject*& removeAfterDispatch;
     bool thresholdSupported = true;
     bool thresholdEnabled = false;
     std::uint32_t supportedSettings = 3;
@@ -210,10 +217,18 @@ namespace {
               sdbus::registerProperty("OnBattery").withGetter([] { return false; })
           )
           .forInterface(kManagerInterface);
-      connection->enterEventLoopAsync();
+      worker = std::jthread([this](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+          const bool processed = connection->processPendingEvent();
+          if (auto* object = std::exchange(removeAfterDispatch, nullptr)) object->unregister();
+          if (!processed) {
+            const auto data = connection->getEventLoopPollData();
+            pollfd fds[] = {{data.fd, static_cast<short>(data.events), 0}, {data.eventFd, POLLIN, 0}};
+            (void)::poll(fds, 2, 10);
+          }
+        }
+      });
     }
-
-    ~FakeUPower() { connection->leaveEventLoop(); }
 
     FakeBattery& addBattery(
         const std::string& id, std::string model, bool emitSignal = false, bool powerSupply = true,
@@ -223,7 +238,7 @@ namespace {
       batteries.push_back(
           std::make_unique<FakeBattery>(
               *connection, path, "NOCTALIA_TEST_" + id, std::move(model), powerSupply, registerChargeMethod,
-              unregisterBeforeFirstIntrospection
+              unregisterBeforeFirstIntrospection, removeAfterDispatch
           )
       );
       {
@@ -259,6 +274,8 @@ namespace {
     std::mutex pathsMutex;
     std::vector<sdbus::ObjectPath> paths;
     std::vector<std::unique_ptr<FakeBattery>> batteries;
+    sdbus::IObject* removeAfterDispatch = nullptr; // Only the fake's event loop accesses this.
+    std::jthread worker; // Stop and join before destroying the fake objects.
   };
 
   template <typename Predicate> void drainUntil(SystemBus& bus, Predicate&& predicate) {
@@ -285,6 +302,10 @@ namespace {
 
 class PowerTabTestAccess {
 public:
+  static bool empty(const PowerTab& tab) {
+    TEST_CHECK(tab.m_cardsScroll->visible() != tab.m_emptyState->visible());
+    return tab.m_emptyState->visible();
+  }
   static void rebuild(PowerTab& tab) { tab.rebuildChargeLimits(); }
   static std::size_t rowCount(const PowerTab& tab) { return tab.m_chargeLimitRows.size(); }
   static bool nameVisible(const PowerTab& tab, std::size_t index) {
@@ -325,6 +346,26 @@ public:
 int main() {
   i18n::Service::instance().init("en");
   FakeUPower fake;
+  ScaledRenderer renderer;
+  {
+    // A running UPower service may have no data until a peripheral appears.
+    SystemBus emptyBus;
+    UPowerService service(emptyBus);
+    PowerTab tab(&service, nullptr);
+    auto root = tab.create();
+    tab.update(renderer);
+    TEST_CHECK(PowerTabTestAccess::empty(tab));
+
+    auto& peripheral = fake.addBattery("EXTERNAL", "Wireless Mouse", true, false);
+    drainUntil(emptyBus, [&] { return findBattery(service, peripheral.path) != nullptr; });
+    tab.update(renderer);
+    TEST_CHECK(!PowerTabTestAccess::empty(tab));
+    fake.removeBattery(peripheral);
+    drainUntil(emptyBus, [&] { return findBattery(service, peripheral.path) == nullptr; });
+    tab.update(renderer);
+    TEST_CHECK(PowerTabTestAccess::empty(tab));
+    tab.onClose();
+  }
   auto& bat0 = fake.addBattery("BAT0", "Primary Battery");
   auto& bat1 = fake.addBattery("BAT1", "Secondary Battery");
   auto& mouse = fake.addBattery("MOUSE0", "Wireless Mouse", false, false);
@@ -372,7 +413,8 @@ int main() {
 
     PowerTab tab(&service, nullptr);
     auto root = tab.create();
-    PowerTabTestAccess::rebuild(tab);
+    tab.update(renderer);
+    TEST_CHECK(!PowerTabTestAccess::empty(tab));
     TEST_CHECK(PowerTabTestAccess::rowCount(tab) == 2);
     TEST_CHECK(PowerTabTestAccess::nameVisible(tab, 0));
     TEST_CHECK(PowerTabTestAccess::nameVisible(tab, 1));

@@ -1,5 +1,6 @@
 #include "pipewire/sound_player.h"
 
+#include "core/deferred_call.h"
 #include "core/log.h"
 #include "pipewire/pipewire_context.h"
 #include "system/freedesktop_key_file.h"
@@ -179,7 +180,10 @@ namespace {
 
 } // namespace
 
-SoundPlayer::SoundPlayer() {
+SoundPlayer::SoundPlayer() = default;
+
+void SoundPlayer::ensurePlaybackLoop() {
+  if (m_threadLoop != nullptr) return;
   m_threadLoop = pw_thread_loop_new("noctalia-sound", nullptr);
   if (m_threadLoop == nullptr) {
     kLog.warn("failed to create sound playback loop");
@@ -232,7 +236,7 @@ void SoundPlayer::setTheme(std::string theme) {
 }
 
 void SoundPlayer::loadThemeSounds() {
-  m_buffers.clear();
+  m_themeSounds.clear();
   if (!m_shellSoundsEnabled || m_theme.empty()) {
     return;
   }
@@ -249,17 +253,15 @@ void SoundPlayer::loadThemeSounds() {
       continue;
     }
 
-    SoundBuffer buffer;
-    if (const auto error = decode(result.path, buffer)) {
-      kLog.warn("failed to load sound \"{}\" from {}: {}", event, result.path.string(), *error);
-      continue;
-    }
-    m_buffers[std::string(event)] = std::make_shared<const SoundBuffer>(std::move(buffer));
-    kLog.info("sound theme '{}': loaded {} for event '{}'", m_theme, result.path.c_str(), event);
+    auto sound = std::make_shared<ThemeSound>();
+    sound->path = result.path;
+    m_themeSounds.emplace(event, std::move(sound));
   }
 }
 
 SoundPlayer::~SoundPlayer() {
+  m_themeSounds.clear();
+  m_decoder.stop();
   if (m_threadLoop != nullptr) {
     pw_thread_loop_stop(m_threadLoop);
   }
@@ -326,14 +328,41 @@ SoundPlayer::loadPluginSound(std::uint64_t ownerId, const std::string& name, con
 void SoundPlayer::unloadPluginSounds(std::uint64_t ownerId) { m_pluginBuffers.erase(ownerId); }
 
 void SoundPlayer::play(std::string_view name) {
-  if (!m_shellSoundsEnabled || m_disabledEvents.contains(name)) {
+  if (!m_shellSoundsEnabled || m_volume <= 0 || m_disabledEvents.contains(name)) {
     return;
   }
-  const auto it = m_buffers.find(std::string(name));
-  if (it == m_buffers.end()) {
+  const auto it = m_themeSounds.find(std::string(name));
+  if (it == m_themeSounds.end()) return;
+  auto& sound = *it->second;
+  if (sound.buffer) {
+    playBuffer(it->first, sound.buffer);
     return;
   }
-  playBuffer(std::string(name), it->second);
+  if (sound.loading) return;
+
+  // Decode only sounds actually used, off the UI and realtime threads.
+  // A theme change or teardown invalidates queued results. Multiple triggers
+  // for the same pending sound coalesce just like an already playing stream.
+  sound.loading = m_decoder.post([this, weak = std::weak_ptr<ThemeSound>(it->second), path = sound.path,
+                                  event = it->first] {
+    if (weak.expired()) return;
+    auto buffer = std::make_shared<SoundBuffer>();
+    if (const auto error = decode(path, *buffer)) {
+      kLog.warn("failed to load sound \"{}\" from {}: {}", event, path.string(), *error);
+      buffer.reset();
+    }
+    DeferredCall::callLater([this, weak, event, buffer = std::move(buffer)] {
+      const auto current = weak.lock();
+      if (!current) return;
+      current->loading = false;
+      if (!buffer) {
+        m_themeSounds.erase(event);
+        return;
+      }
+      current->buffer = buffer;
+      if (!m_disabledEvents.contains(event)) playBuffer(event, buffer);
+    });
+  });
 }
 
 void SoundPlayer::playPluginSound(std::uint64_t ownerId, const std::string& name) {
@@ -352,9 +381,9 @@ void SoundPlayer::playPluginSound(std::uint64_t ownerId, const std::string& name
 }
 
 void SoundPlayer::playBuffer(const std::string& name, const std::shared_ptr<const SoundBuffer>& buffer) {
-  if (m_loop == nullptr || m_volume <= 0.0F || buffer->samples.empty()) {
-    return;
-  }
+  if (m_volume <= 0.0F || buffer->samples.empty()) return;
+  ensurePlaybackLoop();
+  if (m_loop == nullptr) return;
 
   // Audio callbacks and stream cleanup run independently of the shell's UI loop.
   const ThreadLoopLock lock(m_threadLoop);

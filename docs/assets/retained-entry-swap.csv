@@ -1,0 +1,9 @@
+trial,entry,startup_loads,swap_loads,after_backup_write,new_edit_loads,changed_on_swap,changed_on_edit,changed_after_backup
+old,desktop,1,0,1,0,0,0,2341
+old,layer,1,0,1,0,0,0,1648
+old,panel,1,0,1,0,0,1649,
+old,tile,1,0,0,0,0,0,0
+fixed,desktop,1,1,0,1,2341,2590,0
+fixed,layer,1,1,0,1,1648,1852,0
+fixed,panel,1,1,0,1,1649,1814,
+fixed,tile,1,1,0,1,249,309,0

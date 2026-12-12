@@ -179,9 +179,7 @@ namespace noctalia::theme {
 
   TemplateApplyService::TemplateApplyService(ConfigService& config, std::chrono::milliseconds hookShutdownGrace)
       : m_config(config), m_hookShutdownGrace(hookShutdownGrace),
-        m_hookRunner(std::make_unique<HookRunner>(HookRunner::kDefaultMaxConcurrent, m_hookCancel)) {
-    m_worker = std::thread([this] { workerLoop(); });
-  }
+        m_hookRunner(std::make_unique<HookRunner>(HookRunner::kDefaultMaxConcurrent, m_hookCancel)) {}
 
   TemplateApplyService::~TemplateApplyService() {
     {
@@ -211,9 +209,7 @@ namespace noctalia::theme {
           std::chrono::duration_cast<std::chrono::duration<double>>(m_hookShutdownGrace).count()
       );
     });
-    if (m_worker.joinable()) {
-      m_worker.join();
-    }
+    m_worker.stop();
     // Destroyed inside the grace window: its destructor waits for the running hooks, and
     // the same deadline terminates them.
     m_hookRunner.reset();
@@ -289,7 +285,9 @@ namespace noctalia::theme {
             request.force || newlyEnabled || m_inFlight || (m_pendingRequest.has_value() && m_pendingRequest->force);
         m_warningGeneration->store(request.generation);
         m_lastAppliedRequest = request;
+        const bool needsWorker = !m_pendingRequest.has_value();
         m_pendingRequest = std::move(request);
+        if (needsWorker) m_worker.post([this] { applyPending(); });
         queued = true;
       }
     }
@@ -668,99 +666,94 @@ namespace noctalia::theme {
     return resolved;
   }
 
-  void TemplateApplyService::workerLoop() {
-    while (true) {
-      ApplyRequest request;
-      {
-        std::unique_lock lock(m_mutex);
+  void TemplateApplyService::applyPending() const {
+    ApplyRequest request;
+    {
+      std::unique_lock lock(m_mutex);
 
-        // Wait for initial request
-        m_cv.wait(lock, [this] { return m_shutdown || m_pendingRequest.has_value(); });
-
-        if (m_shutdown) {
-          return;
-        }
-
-        // Coalesce bursts of requests (theme scrubbing, wallpaper cycling) into one
-        // application: wait for a quiet window, but never defer past kMaxRequestDeferral
-        // from the first request of the burst, so a steady request stream still applies.
-        const auto burstStart = std::chrono::steady_clock::now();
-        const auto deferralLimit = burstStart + kMaxRequestDeferral;
-        auto quietUntil = burstStart + kRequestQuietWindow;
-        auto lastGeneration = m_nextGeneration;
-
-        while (!m_shutdown) {
-          const auto wakeAt = std::min(quietUntil, deferralLimit);
-          if (std::chrono::steady_clock::now() >= wakeAt) {
-            break;
-          }
-          m_cv.wait_until(lock, wakeAt);
-          if (m_nextGeneration != lastGeneration) {
-            lastGeneration = m_nextGeneration;
-            quietUntil = std::chrono::steady_clock::now() + kRequestQuietWindow;
-          }
-        }
-
-        // A held service applies nothing until released; the newest request is kept.
-        m_cv.wait(lock, [this] { return m_shutdown || !m_held; });
-
-        if (m_shutdown) {
-          return;
-        }
-
-        request = std::move(*m_pendingRequest);
-        m_pendingRequest.reset();
-        m_inFlight = true;
-        m_pendingWarnings.clear();
+      if (m_shutdown) {
+        return;
       }
 
-      applyRequest(request);
+      // Coalesce bursts of requests (theme scrubbing, wallpaper cycling) into one
+      // application: wait for a quiet window, but never defer past kMaxRequestDeferral
+      // from the first request of the burst, so a steady request stream still applies.
+      const auto burstStart = std::chrono::steady_clock::now();
+      const auto deferralLimit = burstStart + kMaxRequestDeferral;
+      auto quietUntil = burstStart + kRequestQuietWindow;
+      auto lastGeneration = m_nextGeneration;
 
-      // Hooks of the current generation must finish before the after-apply callback
-      // reports the theme as applied. A superseded generation skips the drain; the next
-      // applyRequest() waits its hooks out before touching anything.
-      if (!requestSuperseded(request.generation)) {
-        m_hookRunner->waitIdle();
+      while (!m_shutdown) {
+        const auto wakeAt = std::min(quietUntil, deferralLimit);
+        if (std::chrono::steady_clock::now() >= wakeAt) {
+          break;
+        }
+        m_cv.wait_until(lock, wakeAt);
+        if (m_nextGeneration != lastGeneration) {
+          lastGeneration = m_nextGeneration;
+          quietUntil = std::chrono::steady_clock::now() + kRequestQuietWindow;
+        }
       }
 
-      std::function<void()> afterApplyCallback;
-      std::function<void()> warningCallback;
-      {
-        std::scoped_lock lock(m_mutex);
-        m_inFlight = false;
-        // A superseded generation reports nothing and leaves an owed palette change to the
-        // generation that replaced it.
-        if (!m_shutdown && request.generation == m_nextGeneration) {
-          if (m_afterApplyCallback) {
-            const bool paletteChanged = std::exchange(m_paletteChangedOwed, false);
-            afterApplyCallback = [callback = m_afterApplyCallback, mode = request.defaultMode, paletteChanged] {
-              callback(mode, paletteChanged);
-            };
-          }
-          if (m_warningCallback && !m_pendingWarnings.empty()) {
-            warningCallback = [callback = m_warningCallback, warnings = std::move(m_pendingWarnings),
-                               warningGeneration = m_warningGeneration, generation = request.generation] {
-              if (warningGeneration->load() != generation) {
-                return;
+      // A held service applies nothing until released; the newest request is kept.
+      m_cv.wait(lock, [this] { return m_shutdown || !m_held; });
+
+      if (m_shutdown) {
+        return;
+      }
+
+      request = std::move(*m_pendingRequest);
+      m_pendingRequest.reset();
+      m_inFlight = true;
+      m_pendingWarnings.clear();
+    }
+
+    applyRequest(request);
+
+    // Hooks of the current generation must finish before the after-apply callback
+    // reports the theme as applied. A superseded generation skips the drain; the next
+    // applyRequest() waits its hooks out before touching anything.
+    if (!requestSuperseded(request.generation)) {
+      m_hookRunner->waitIdle();
+    }
+
+    std::function<void()> afterApplyCallback;
+    std::function<void()> warningCallback;
+    {
+      std::scoped_lock lock(m_mutex);
+      m_inFlight = false;
+      // A superseded generation reports nothing and leaves an owed palette change to the
+      // generation that replaced it.
+      if (!m_shutdown && request.generation == m_nextGeneration) {
+        if (m_afterApplyCallback) {
+          const bool paletteChanged = std::exchange(m_paletteChangedOwed, false);
+          afterApplyCallback = [callback = m_afterApplyCallback, mode = request.defaultMode, paletteChanged] {
+            callback(mode, paletteChanged);
+          };
+        }
+        if (m_warningCallback && !m_pendingWarnings.empty()) {
+          warningCallback = [callback = m_warningCallback, warnings = std::move(m_pendingWarnings),
+                             warningGeneration = m_warningGeneration, generation = request.generation] {
+            if (warningGeneration->load() != generation) {
+              return;
+            }
+            std::string message;
+            for (const std::string& warning : warnings) {
+              if (!message.empty()) {
+                message += "\n\n";
               }
-              std::string message;
-              for (const std::string& warning : warnings) {
-                if (!message.empty()) {
-                  message += "\n\n";
-                }
-                message += warning;
-              }
-              callback(message);
-            };
-          }
+              message += warning;
+            }
+            callback(message);
+          };
         }
       }
-      if (warningCallback) {
-        DeferredCall::callLater(std::move(warningCallback));
-      }
-      if (afterApplyCallback) {
-        DeferredCall::callLater(std::move(afterApplyCallback));
-      }
+    }
+    if (warningCallback) {
+      DeferredCall::callLater(std::move(warningCallback));
+    }
+    if (afterApplyCallback) {
+      DeferredCall::callLater(std::move(afterApplyCallback));
     }
   }
 

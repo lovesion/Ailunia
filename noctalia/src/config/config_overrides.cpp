@@ -1451,7 +1451,8 @@ std::optional<Config> ConfigService::configForOverrides(const toml::table& overr
   return parsed;
 }
 
-noctalia::config::schema::Diagnostics ConfigService::diagnosticsForOverrides(const toml::table& overrides) const {
+noctalia::config::schema::Diagnostics
+ConfigService::diagnosticsForOverrides(const toml::table& overrides, ValidationPlugins* plugins) const {
   auto mergeResult = noctalia::config::mergeConfigWithIncludes(m_configDir, noctalia::config::systemConfigDirs());
   toml::table merged = std::move(mergeResult.merged);
   noctalia::config::ConfigOriginIndex origins = std::move(mergeResult.origins);
@@ -1479,7 +1480,7 @@ noctalia::config::schema::Diagnostics ConfigService::diagnosticsForOverrides(con
   }
   origins.annotate(diagnostics);
 
-  auto semantic = noctalia::config::validateMergedConfig(merged, origins);
+  auto semantic = noctalia::config::validateMergedConfig(merged, origins, plugins);
   diagnostics.entries.insert(
       diagnostics.entries.end(), std::make_move_iterator(semantic.entries.begin()),
       std::make_move_iterator(semantic.entries.end())
@@ -1487,7 +1488,9 @@ noctalia::config::schema::Diagnostics ConfigService::diagnosticsForOverrides(con
   return diagnostics;
 }
 
-bool ConfigService::validateOverrideMutation(const toml::table& candidateOverrides, const OverrideDiagnostics& known) {
+bool ConfigService::validateOverrideMutation(
+    const toml::table& candidateOverrides, const OverrideDiagnostics& known, ValidationPlugins* plugins
+) {
   using noctalia::config::schema::Diagnostics;
   m_lastMutationError.clear();
   if (!m_overridesParseError.empty()) {
@@ -1498,7 +1501,7 @@ bool ConfigService::validateOverrideMutation(const toml::table& candidateOverrid
   try {
     std::optional<Diagnostics> computedCandidate;
     if (known.candidate == nullptr) {
-      computedCandidate = diagnosticsForOverrides(candidateOverrides);
+      computedCandidate = diagnosticsForOverrides(candidateOverrides, plugins);
     }
     const Diagnostics& candidate = known.candidate != nullptr ? *known.candidate : *computedCandidate;
     const auto fatal = std::ranges::find_if(candidate.entries, [](const auto& entry) {
@@ -1511,7 +1514,7 @@ bool ConfigService::validateOverrideMutation(const toml::table& candidateOverrid
     }
     std::optional<Diagnostics> computedBaseline;
     if (known.baseline == nullptr) {
-      computedBaseline = diagnosticsForOverrides(m_persistedOverridesTable);
+      computedBaseline = diagnosticsForOverrides(m_persistedOverridesTable, plugins);
     }
     const Diagnostics& baseline = known.baseline != nullptr ? *known.baseline : *computedBaseline;
     const auto introduced = candidate.introducedErrorsComparedTo(baseline);
@@ -2030,19 +2033,23 @@ bool ConfigService::commitOverrideTable(toml::table next, bool* changed, const O
     return true;
   }
 
-  // writeOverridesToFile validates the new table and restores the persisted one on failure.
-  m_overridesTable = std::move(next);
-  if (!writeOverridesToFile(known)) {
-    if (m_lastMutationError.empty()) {
-      kLog.warn("failed to write {}", m_overridesPath);
+  {
+    // Use one view through validation, reload and any migration write. A callback
+    // can start another edit and must see any intervening manifest changes.
+    ValidationPlugins plugins;
+    m_overridesTable = std::move(next);
+    if (!writeOverridesToFile(known, &plugins)) {
+      if (m_lastMutationError.empty()) {
+        kLog.warn("failed to write {}", m_overridesPath);
+      }
+      return false;
     }
-    return false;
-  }
 
-  if (changed != nullptr) {
-    *changed = true;
+    if (changed != nullptr) {
+      *changed = true;
+    }
+    loadAll(&plugins);
   }
-  loadAll();
   fireReloadCallbacks();
   return true;
 }
@@ -2744,12 +2751,12 @@ void ConfigService::applyWallpaperSelection(
   }
 }
 
-bool ConfigService::writeOverridesToFile(const OverrideDiagnostics& known) {
+bool ConfigService::writeOverridesToFile(const OverrideDiagnostics& known, ValidationPlugins* plugins) {
   if (m_overridesPath.empty()) {
     m_overridesTable = m_persistedOverridesTable;
     return false;
   }
-  if (!validateOverrideMutation(m_overridesTable, known)) {
+  if (!validateOverrideMutation(m_overridesTable, known, plugins)) {
     m_overridesTable = m_persistedOverridesTable;
     return false;
   }

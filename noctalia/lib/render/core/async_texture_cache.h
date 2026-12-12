@@ -1,11 +1,10 @@
 #pragma once
 
+#include "core/demand_queue.h"
 #include "core/poll_source.h"
 #include "render/core/color.h"
 #include "render/core/texture_handle.h"
 
-#include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -13,7 +12,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -132,7 +130,6 @@ private:
   };
 
   static DecodedJob decode(const ImageDecodeRequest& request);
-  void workerLoop();
   void signalMain();
   void pushResult(DecodedJob job);
   void makeCurrent();
@@ -146,12 +143,9 @@ private:
   std::unique_ptr<TextureManager> m_ownedTextureManager;
   TextureManager* m_textureManager = nullptr;
   int m_eventFd = -1;
-  std::vector<std::thread> m_workers;
-  std::atomic<bool> m_shutdown{false};
+  DemandQueue m_decodes;
 
-  mutable std::mutex m_queueMutex;
-  std::condition_variable m_queueCv;
-  std::deque<ImageDecodeRequest> m_jobQueue;
+  // The main thread owns request state. Workers only post results.
   std::unordered_set<ImageDecodeRequest, RequestHash> m_inFlight;
   std::unordered_set<ImageDecodeRequest, RequestHash> m_canceled;
 

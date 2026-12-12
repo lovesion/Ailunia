@@ -6,8 +6,7 @@
  * flat command array per surface per frame and the shim turns it into a zui
  * scene. See docs/03-architecture.md ("边界规则").
  *
- * Status: M0 (ABI v1). Only boxes and group push/pop are implemented so far;
- * picture/glyph/path commands are reserved and return UNSUPPORTED.
+ * ARC describes a clockwise, stroked circle segment inscribed in rect.
  */
 
 #ifndef AILUNIA_ZUI_H
@@ -27,6 +26,9 @@ extern "C" {
 #define AILUNIA_ZUI_ERROR_OUT_OF_MEMORY 2
 #define AILUNIA_ZUI_ERROR_INVALID_ARGUMENT 3
 #define AILUNIA_ZUI_ERROR_UNSUPPORTED 4
+/* Nonfatal submit result: unsupported commands were skipped. The remaining
+ * scene was processed. Use frame.drawn for presentation, frame.more for work. */
+#define AILUNIA_ZUI_SUBMIT_PARTIAL 5
 
 /* Command kinds. */
 #define AILUNIA_ZUI_COMMAND_BOX 0u
@@ -36,14 +38,22 @@ extern "C" {
 #define AILUNIA_ZUI_COMMAND_SHADOW 3u
 #define AILUNIA_ZUI_COMMAND_PICTURE 4u
 #define AILUNIA_ZUI_COMMAND_GLYPHS 5u
+/* One connected cubic path. Each quad stores (start, control 1) in dest
+ * and (control 2, end) in source. The stroke uses edge and edge_width.
+ * Optional fill fades down to rect.y and uses reserved for its scene tag. */
 #define AILUNIA_ZUI_COMMAND_PATH 6u
+#define AILUNIA_ZUI_PATH_SEGMENTS 128u
 /* Destination-out picture: alpha coverage is removed from the target. */
 #define AILUNIA_ZUI_COMMAND_ERASE 7u
+#define AILUNIA_ZUI_COMMAND_ARC 8u
 
 /* Command flags. */
 #define AILUNIA_ZUI_FLAG_HAS_CLIP 1u
 #define AILUNIA_ZUI_FLAG_HAS_EDGE 2u
 #define AILUNIA_ZUI_FLAG_FLIP_Y 4u
+#define AILUNIA_ZUI_FLAG_ROUND_CAP 8u
+#define AILUNIA_ZUI_FLAG_HAS_TONE 16u
+#define AILUNIA_ZUI_FLAG_HAS_SCRIM 32u
 
 /* Fill kinds for BOX. */
 #define AILUNIA_ZUI_FILL_SOLID 0u
@@ -53,6 +63,7 @@ extern "C" {
 #define AILUNIA_ZUI_FIT_FILL 0u
 #define AILUNIA_ZUI_FIT_COVER 1u
 #define AILUNIA_ZUI_FIT_CONTAIN 2u
+#define AILUNIA_ZUI_FIT_REPEAT 3u
 
 typedef struct ailunia_zui ailunia_zui;
 
@@ -98,7 +109,7 @@ typedef struct ailunia_zui_quad {
 
 
 typedef struct ailunia_zui_frame {
-  /* 1 if the surface was ready and a frame was submitted. */
+  /* 1 if a buffer was submitted, independently of command support. */
   uint8_t drawn;
   /* 1 if zui still has work (animation, uploads); submit another frame. */
   uint8_t more;
@@ -133,16 +144,25 @@ typedef struct ailunia_zui_command {
   ailunia_zui_color edge;
   float edge_width;
   float opacity;
-  float transform[6]; /* PUSH: [a b c d e f] column-major 2x3 */
-  ailunia_zui_rect clip; /* PUSH: clip rectangle when FLAG_HAS_CLIP */
+  union {
+    float transform[6]; /* PUSH: [a b c d e f] column-major 2x3 */
+    float scrim_position[4]; /* PICTURE: use with HAS_SCRIM. May coexist with tone. */
+  };
+  /* PUSH: clip rectangle. Repeating PICTURE/ERASE: one tile's logical
+   * width and height. The first tile starts at rect's top-left corner. */
+  ailunia_zui_rect clip;
   float clip_radius;
   uint32_t flags;
   uint32_t fill_kind; /* BOX: SOLID or LINEAR */
-  uint32_t stop_count; /* BOX gradient: 2..4 */
-  float gradient_angle;
-  float stop_position[4];
+  uint32_t stop_count; /* BOX gradient or PICTURE scrim: 2..4 */
+  float gradient_angle; /* Degrees clockwise from up */
+  union {
+    float stop_position[4];
+    float arc_angles[2]; /* ARC: start and positive sweep in radians, starting at the right */
+    float tone[2]; /* PICTURE with HAS_TONE: saturation, brightness */
+  };
   ailunia_zui_color stop_color[4];
-  uint32_t fit; /* PICTURE: FILL/COVER/CONTAIN */
+  uint32_t fit; /* PICTURE/ERASE: FILL/COVER/CONTAIN/REPEAT */
   char key[40]; /* PICTURE: NUL-terminated zui picture key */
   uint32_t glyph_page; /* GLYPHS: zui glyph page id */
   uint32_t quad_offset; /* GLYPHS: first quad in the submit quad array */
@@ -160,6 +180,13 @@ ailunia_zui* ailunia_zui_create(
 
 void ailunia_zui_destroy(ailunia_zui* self);
 
+/* Nonzero identity shared by all canvases using the same live display atlas.
+ * Recreating a canvas preserves it. Recreating the atlas changes it. */
+uint64_t ailunia_zui_atlas_generation(const ailunia_zui* self);
+
+/* True only when the active physical device is Mesa's software Vulkan driver. */
+int32_t ailunia_zui_uses_lavapipe(const ailunia_zui* self);
+
 int32_t ailunia_zui_resize(ailunia_zui* self, ailunia_zui_size size);
 
 /*
@@ -170,20 +197,39 @@ int32_t ailunia_zui_resize(ailunia_zui* self, ailunia_zui_size size);
 int32_t ailunia_zui_picture(
     ailunia_zui* self, const char* key, uint32_t width, uint32_t height, const uint8_t* pixels);
 
+/* Edge-clamped, single-level texture for magnified backgrounds. */
+int32_t ailunia_zui_picture_exact(
+    ailunia_zui* self, const char* key, uint32_t width, uint32_t height, const uint8_t* pixels);
+
+/* Exact, wrapping RGBA8 texture for FIT_REPEAT only. Use a distinct key.
+ * Returns an error if an independent atlas slot cannot be allocated. */
+int32_t ailunia_zui_picture_repeat(
+    ailunia_zui* self, const char* key, uint32_t width, uint32_t height, const uint8_t* pixels);
+
 void ailunia_zui_picture_drop(ailunia_zui* self, const char* key);
 
-/* 1 if the picture is present in the canvas atlas, 0 if it is missing. */
+/* 1 if the picture is present in the canvas atlas, 0 if it is missing.
+ * A hit or successful upload reserves an independent exact/repeat image for
+ * this handle until its next scene is built. Explicit drop invalidates the
+ * key on the shared atlas, including outstanding reservations. */
 int32_t ailunia_zui_picture_present(ailunia_zui* self, const char* key);
 
 /* Evicts unused picture chunks until the atlas is under `limit_bytes`. */
 void ailunia_zui_picture_trim(ailunia_zui* self, uint64_t limit_bytes);
 
-/* Reports the canvas and shared atlas footprint in bytes. */
+/* Opt into retiring the Wayland swapchain while retaining the display atlas. */
+void ailunia_zui_set_idle_release(ailunia_zui* self, int allow);
+
+/* From the render loop only. Release idle canvas resources without waiting for a frame. */
+void ailunia_zui_trim_idle(void);
+
+/* Reports the canvas and shared atlas footprint in bytes. Zero if the canvas is dormant. */
 void ailunia_zui_memory_info(ailunia_zui* self, ailunia_zui_memory* out_memory);
 
 /*
- * Builds the frame from `commands`, presents it, and fills out_frame.
- * `commands` may be NULL when count is 0. Returns one of the status codes.
+ * Builds the frame from `commands` and fills out_frame. A complete or partial
+ * scene may have no damage. Only out_frame->drawn indicates a presentation.
+ * Early errors clear out_frame. `commands` may be NULL when count is 0.
  */
 int32_t ailunia_zui_submit(
     ailunia_zui* self, uint64_t now_ns, const ailunia_zui_command* commands, size_t count,

@@ -1,0 +1,38 @@
+phase,comm,threads
+calico,calico-:disk$0,1
+calico,calico-shell,4
+calico,llvmpipe-0,1
+calico,llvmpipe-1,1
+clock,[pango] fontcon,1
+clock,ailunia,6
+clock,ailunia:disk$0,1
+clock,gdbus,1
+clock,gmain,1
+clock,llvmpipe-0,1
+clock,llvmpipe-1,1
+clock,pool-spawner,1
+compact-idle,[pango] fontcon,1
+compact-idle,ailunia,6
+compact-idle,ailunia:disk$0,1
+compact-idle,gdbus,1
+compact-idle,gmain,1
+compact-idle,llvmpipe-0,1
+compact-idle,llvmpipe-1,1
+compact-idle,pool-spawner,1
+compact-five,[pango] fontcon,1
+compact-five,ail-script,4
+compact-five,ailunia,6
+compact-five,ailunia:disk$0,1
+compact-five,gdbus,1
+compact-five,gmain,1
+compact-five,llvmpipe-0,1
+compact-five,llvmpipe-1,1
+compact-five,pool-spawner,1
+compact-stopped,[pango] fontcon,1
+compact-stopped,ailunia,6
+compact-stopped,ailunia:disk$0,1
+compact-stopped,gdbus,1
+compact-stopped,gmain,1
+compact-stopped,llvmpipe-0,1
+compact-stopped,llvmpipe-1,1
+compact-stopped,pool-spawner,1

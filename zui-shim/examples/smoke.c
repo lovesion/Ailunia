@@ -38,6 +38,8 @@ struct app {
   int need_frame;
   int drawn;
   int last_status;
+  int missing_repeat;
+  int failed;
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -56,7 +58,7 @@ static void draw_frame(struct app* app) {
   const float height = (float)app->height;
   const float margin = 20.0F;
 
-  ailunia_zui_command commands[3];
+  ailunia_zui_command commands[4];
   memset(commands, 0, sizeof(commands));
 
   commands[0].kind = AILUNIA_ZUI_COMMAND_BOX;
@@ -83,16 +85,28 @@ static void draw_frame(struct app* app) {
   commands[2].fill = (ailunia_zui_color){0.14F, 0.19F, 0.28F, 1.0F};
   commands[2].opacity = 1.0F;
 
+  if (app->missing_repeat) {
+    commands[3].kind = AILUNIA_ZUI_COMMAND_PICTURE;
+    commands[3].tag = 4;
+    commands[3].fit = AILUNIA_ZUI_FIT_REPEAT;
+    commands[3].rect = (ailunia_zui_rect){0, 0, width, height};
+    commands[3].clip = (ailunia_zui_rect){0, 0, 16, 16};
+    commands[3].opacity = 1;
+    strcpy(commands[3].key, "not-uploaded");
+  }
   ailunia_zui_frame frame;
   memset(&frame, 0, sizeof(frame));
   const ailunia_zui_color background = {0.02F, 0.03F, 0.06F, 1.0F};
-  const int status = ailunia_zui_submit(app->zui, 0, commands, 3, NULL, 0, background, &frame);
+  const int status = ailunia_zui_submit(app->zui, 0, commands, app->missing_repeat ? 4 : 3, NULL, 0, background, &frame);
   app->last_status = status;
-  if (status != AILUNIA_ZUI_OK) {
-    fprintf(stderr, "ailunia-zui-smoke: submit failed with status %d\n", status);
+  if (status != (app->missing_repeat ? AILUNIA_ZUI_SUBMIT_PARTIAL : AILUNIA_ZUI_OK)) {
+    fprintf(stderr, "ailunia-zui-smoke: unexpected status %d drawn=%u\n", status, (unsigned)frame.drawn);
+    app->failed = 1;
+    app->running = 0;
     return;
   }
-  app->drawn = 1;
+  if (app->missing_repeat) printf("ailunia-zui-smoke: partial status=%d\n", status);
+  app->drawn |= frame.drawn != 0;
   app->need_frame = frame.more != 0;
   printf(
       "ailunia-zui-smoke: frame drawn=%u more=%u instances=%u draws=%u\n", (unsigned)frame.drawn,
@@ -206,8 +220,10 @@ int main(int argc, char** argv) {
       app.width = (uint32_t)parse_int(argv[++i], (int)app.width);
     } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
       app.height = (uint32_t)parse_int(argv[++i], (int)app.height);
+    } else if (strcmp(argv[i], "--missing-repeat") == 0) {
+      app.missing_repeat = 1;
     } else if (strcmp(argv[i], "--help") == 0) {
-      printf("usage: %s [--seconds N] [--width N] [--height N]\n", argv[0]);
+      printf("usage: %s [--seconds N] [--width N] [--height N] [--missing-repeat]\n", argv[0]);
       return 0;
     } else {
       fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -321,6 +337,7 @@ int main(int argc, char** argv) {
   wl_registry_destroy(app.registry);
   wl_display_disconnect(app.display);
 
+  if (app.failed) return 1;
   if (!app.drawn) {
     fprintf(stderr, "ailunia-zui-smoke: no frame was drawn\n");
     return 1;

@@ -1,27 +1,26 @@
 # Ailunia 续接 · 2026-12-12
 
-当前分支 `followup/umbriel-validation`，基于 `master@d731782`。原交接来自 `master@59e668a`。PR #1 的锁屏原图、校验器和跨管理器纹理键修复已合并。目标机锁屏 changed 0.00%、mean 0.002%。[PR #1](https://github.com/lovesion/Ailunia/pull/1) · [维护者原图](https://github.com/lovesion/Ailunia/pull/1#issuecomment-7622628848)
+[PR #3](https://github.com/lovesion/Ailunia/pull/3) 从 `CrispBiscuit:followup/zui-cache-and-controls` 指向 `lovesion:master@b8d75c5`。[此前记录](https://github.com/CrispBiscuit/Ailunia/blob/796f893d80bca43d93d044c19f073e11ce760656/HANDOFF.md)保留早期包和回滚索引。原始 [HANDOVER.md](HANDOVER.md) 按编写时的状态保留。
 
-本轮修复、日历三处像素对照、六个未通过的历史 golden 及剩余体验风险集中在[桌面体验审查](docs/15-ux-audit.md)。分支可单独交付，回退本轮提交即可恢复基线行为。测试未改动笔记本配置。
+## 交付和环境
 
-## 本机路径
+- `D:\Github\Ailunia`，本机复查脚本和包位于 `scratch/handoff/idle4`。程序提交 `4c33ba7`，`ailunia-4c33ba7-linux-x86_64.tar.gz` 的 SHA-256 为 `901dffb0003f13a1b504f75d170d9c6c7e33136e0cb4ce93cc7b7989e8d07a1e`。含 `usr/local` 安装树和许可证，已核对链接和 112 个文件。未在笔记本部署。保留 `5d1b2ee` 回滚包。
+- Ubuntu-Codex 中用 `bash scratch/handoff/arch.sh run` 进入隔离 Arch SDK。同步 C++、zui-shim、third_party/zui。源码为 `/src`，构建为 `/work/build`。用 `meson compile -C /work/build`、`meson test -C /work/build --no-rebuild`、[Zig 测试](zui-shim/README.md)。选择控件的行高用例需真正的等宽字体。客体有中英文字体。
+- `E:\VMs\Ailunia-CachyOS` 独立 UEFI VHDX、KVM、6 vCPU、8 GiB、7.3.7-2-cachyos。用 `idle4/vm.py` 传入临时介质，每轮独占。客体普通用户无头 umbriel、软件 Vulkan、离线。证据根为虚拟机目录的 `evidence/20261212T`，下列后缀按 UTC。外部录屏补丁只在本机 `scratch/handoff/vm-followup/recorder-flex.patch`。
 
-- 源码位于 `D:\Github\Ailunia`。核查日志与工作介质索引位于 `scratch/handoff/vm-followup/`。
-- 虚拟机位于 `E:\VMs\Ailunia-CachyOS`，说明见该目录的 `README.md`。独立 UEFI VHDX 使用 7.3.7-2-cachyos 内核和 umbriel 1.0.0，虚拟化类型为 KVM。测试期间客体无网卡，Wayland 客户端使用普通用户。
-- `evidence/20261211T150353Z-audit` 保存 golden、parity 与插件原始截图归档、日志及插件版本。该轮 Meson 日志目录缺失，测试在启动前退出。
-- `evidence/20261211T151814Z-followup` 保存新旧版日历截图、两个缩放的滚轮/点击前后图、214 项客体测试日志与独立返回码。`evidence/20261211T152144Z-styles` 保存柔和/玻璃截图、目录保护和失败 IPC 验证。二者均自动关机。
-- Windows 命令可从虚拟机目录执行。控制台用 `.\Start-CachyOS.ps1 -Mode Console`，日历用 `-Mode Calendar`，单测用 `-Mode Unit`。VHDX 使用独占锁。验证入口在客体暂时授予测试用户软件渲染所需的 `/dev/udmabuf` 访问权，退出时撤回。客体修改可由新旧二进制包对照，宿主未注册 Hyper-V 机器。
+## 进度
 
-## 原机验收
+已推送插件修复至 `224b3f1`。`4d33a1c` 的构建 `1c56b777` 在 `135308Z-registry5-unit` 通过 222 项。`135928Z-registry5-check` 是首次和复启的事件数。`135430Z-host5-swap` 复现漏更，`140847Z-host5-fixed` 核对 `e6ec4cd`（`e757e17a`）四个入口。`142144Z-hot6-recover` 的 `90b585d4` 由 `hot6-report.py` 核对，16 个阶段均通过。该版未重复完整安装包长测。
 
-用实际笔记本主题、顶栏与显示器打开日历，核对标题、侧栏和两张卡片之间的底板。虚拟机使用软件渲染，无法提供 Intel i915 GEM 测量。原机的 `local/ai-usagebar-rotate` 与 `local/liuguang` 需要原版本。
+`135608Z-props5-check`、`140136Z-vertex5-pair`、`141048Z-soft5-pair` 均为诊断版。[渲染实验](experiments/rendering/README.md)包含实测的 soft5、只验证链接的 soft6、采样脚本和图集补丁。未启用到正式构建。当前本地 3 个 Zig 文件已有该补丁，勿重复应用。`scene6-red.log` 和 `path6-compile.log` 分别为 79/80 和 81/82，均因同一个 scene 测试中断，双画布探针未运行。
 
-录屏插件四边遮罩的原版与修正截图保存在 `evidence/20261211T153435Z-recorder`。本地补丁为 `recorder-flex.patch`，只替换了 Ailunia 的录屏参考图。用未修改的官方插件 1.6.1 测试时，检查会指出下侧未变暗。补丁未提交到插件仓库。
+## 核查索引
 
-内存三组运行目录为 `evidence/20261211T153205Z-memory`、`153621Z-memory-trial`、`153951Z-memory-fifo`（同日）。旧版归档为 `tools/payload/before-memory-release.tar`，复制回 `tools/release.tar` 后执行 Smoke 可回滚。[内存实测](docs/16-memory.md)
+[工作清单](PLAN.md) · [画面](docs/15-ux-audit.md) · [内存](docs/16-memory.md) · [资源归属](docs/17-runtime.md)
 
-2026-12-12 的图片备份优化在正式版 `bda3824eb3c55da9e1e141dfe0a84c2ca06dbab2076e09157e80f3f68a32c60e` 上复验。客体 `evidence/20261211T160441Z-ship` 存本轮无探针采样、同日原图与全量 golden。带计数器的基线、图集试验、图片备份试验分别在 `155119Z-profile`、`155441Z-tuned`、`160052Z-accept`（同一 UTC 日期前缀）。临时计数器只在隔离编译副本使用。虚拟机要回退到上一轮低内存版，将 `tools/payload/before-anonymous-release.tar` 复制回 `tools/release.tar` 再执行 Smoke。[原始计数](docs/assets/anonymous-memory.csv)
+- `122212Z-integration-unit` 测试程序 `611f1aed`，Meson 222 项通过，中文布局和选取另测。安装程序 `2107198e` 只变更动态链接信息。`122705Z-ship-4c33ba7` 对应 `ship-data-4c33ba7.py`、`check-legacy4.py` 和 `release-scenes.py`。新固定图和双后端各 19/20，原始 14/20。录屏临时副本分别 20、20、15。#4 五项通过。
+- `084135Z-public-compare` 是 master 与 `5d1b2ee`。`123839Z-soak-4c33ba7` 对照 `5d1b2ee` 和安装包。`soak-data-4c33ba7.py` 与 `soak5-account.py` 已核对 70 分钟 841 点、32 个 VM 和 7 次后台同步。
+- `100937Z-gc-replay`、`102947Z-gc-production` 农历回放，`102740Z-multi-screen` 双屏，`103523Z-graphics-pair` 回收，`104146Z-host-cost` 合成器，`104806Z-baseline-idle` 重查高 CPU。
+- `111826Z-control-fixture`、`112531Z-scene-oracles`、`112816Z-blur-check` 保存 GLES 参考来源。`114044Z-variance-check` 模糊，`120808Z-mask-retry` 重试，`121120Z-tile2-check` 平铺，`121218Z-fade-check` 换图，`121750Z-cycle-fixed` 图集撤除。
 
-隔离 Release 构建入口为 `scratch/handoff/arch.sh run`。原生日历包为 `scratch/handoff/vm-followup/merged-release.tar.gz`。同目录的 `viewport-release.tar.gz` 含 1.25× 评审修复（主程序 SHA-256 前缀 `c60830d1`）。客体在临时目录运行，默认安装可照常启动。协议与双后端截图在 `evidence/20261211T185411Z-viewport`，红绿测试日志在 `scratch/handoff/vm-followup/viewport-*-test.log`。[体验审查](docs/15-ux-audit.md)
-
-同一客体的证据目录统一以 `evidence/20261211T` 开头。全量截图为 `162708Z-allfive`，最终启动器为 `163628Z-launchercheck`，插件启停两轮分别为 `162306Z-fivecheck` 和 `162932Z-lunarcompare`。
+[原机画面](https://github.com/lovesion/Ailunia/pull/3#issuecomment-7647991414)和[同配置短测](https://github.com/lovesion/Ailunia/pull/3#issuecomment-7648328250)对应 `5f868302`。维护者已恢复 master。[原机长测](https://github.com/lovesion/Ailunia/pull/3#issuecomment-7648363894)待回复。

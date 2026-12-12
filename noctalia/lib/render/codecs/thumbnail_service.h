@@ -1,17 +1,15 @@
 #pragma once
 
+#include "core/demand_queue.h"
 #include "core/poll_source.h"
 #include "render/core/texture_handle.h"
 
-#include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -113,7 +111,7 @@ private:
     bool failed = false;
   };
 
-  void workerLoop();
+  void decodeThumbnail(const RequestKey& key);
   void signalMain();
   void pushResult(DecodedJob job);
   void deleteAllTextures();
@@ -137,12 +135,9 @@ private:
   };
 
   int m_eventFd = -1;
-  std::vector<std::thread> m_workers;
-  std::atomic<bool> m_shutdown{false};
+  DemandQueue m_decodes;
 
-  mutable std::mutex m_queueMutex;
-  std::condition_variable m_queueCv;
-  std::deque<RequestKey> m_jobQueue;
+  // The main thread owns request state. Workers only post results.
   std::unordered_set<RequestKey, RequestKeyHash> m_inFlight;
   std::unordered_set<RequestKey, RequestKeyHash> m_canceled;
 

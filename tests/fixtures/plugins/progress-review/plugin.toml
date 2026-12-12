@@ -1,0 +1,11 @@
+id = "local/progress-review"
+name = "Progress regression"
+plugin_api = 55
+version = "1.0.0"
+author = "local"
+license = "MIT"
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 560
+height = 290

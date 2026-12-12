@@ -310,9 +310,22 @@ void Widget::setFrameTickRequestCallback(FrameTickRequestCallback callback) {
 void Widget::setPanelToggleCallback(PanelToggleCallback callback) { m_panelToggleCallback = std::move(callback); }
 
 void Widget::requestUpdate() {
+  m_updatePending = true;
   if (m_updateCallback) {
     m_updateCallback();
   }
+}
+
+void Widget::prepareFrame(Renderer& renderer, float width, float height, FramePass pass) {
+  if (pass == FramePass::All || (pass == FramePass::Requested && m_updatePending)) {
+    // An update requested by doUpdate or doLayout belongs to the next frame.
+    m_updatePending = false;
+    update(renderer);
+  } else if (pass == FramePass::Requested && !expandsInLane()) {
+    return;
+  }
+  // A stretched spacer must start the next lane calculation at its natural size.
+  layout(renderer, width, height);
 }
 
 void Widget::requestRedraw() {

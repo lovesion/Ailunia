@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -651,7 +652,7 @@ namespace {
     const UiTreeRead read{.ownerId = context->ownerId, .handlers = lua_gettop(L)};
     ui::UiTreeNode tree;
     if (readUiTreeNode(L, 1, tree, 0, read, {}, 0)) {
-      context->patch.uiTree = std::move(tree);
+      context->patch.uiTree = std::make_shared<const ui::UiTreeNode>(std::move(tree));
       lua_pushvalue(L, read.handlers);
       lua_setglobal(L, scripting::kUiHandlerTable);
     }

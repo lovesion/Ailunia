@@ -164,15 +164,7 @@ namespace noctalia::theme {
 
   ThemeService::~ThemeService() {
     m_alive.reset();
-    {
-      std::scoped_lock lock(m_wallpaperWorkerMutex);
-      m_wallpaperWorkerShutdown = true;
-      m_wallpaperQueued.reset();
-    }
-    m_wallpaperWorkerCv.notify_all();
-    if (m_wallpaperWorker.joinable()) {
-      m_wallpaperWorker.join();
-    }
+    m_wallpaperWorker.stop();
   }
 
   void ThemeService::apply() { resolveAndSet(/*animate=*/false); }
@@ -382,35 +374,22 @@ namespace noctalia::theme {
     m_wallpaperRequested = key;
     {
       std::scoped_lock lock(m_wallpaperWorkerMutex);
+      const bool queued = m_wallpaperQueued.has_value();
       m_wallpaperQueued = key;
+      if (queued) return;
     }
-    if (!m_wallpaperWorker.joinable()) {
-      m_wallpaperWorker = std::thread([this] { wallpaperWorkerLoop(); });
-    }
-    m_wallpaperWorkerCv.notify_one();
-  }
-
-  void ThemeService::wallpaperWorkerLoop() {
-    const std::weak_ptr<bool> alive = m_alive;
-    while (true) {
-      WallpaperPaletteKey key;
+    m_wallpaperWorker.post([this, alive = std::weak_ptr<bool>(m_alive)] {
+      WallpaperPaletteKey next;
       {
-        std::unique_lock lock(m_wallpaperWorkerMutex);
-        m_wallpaperWorkerCv.wait(lock, [this] { return m_wallpaperWorkerShutdown || m_wallpaperQueued.has_value(); });
-        if (m_wallpaperWorkerShutdown) {
-          return;
-        }
-        key = std::move(*m_wallpaperQueued);
+        std::scoped_lock lock(m_wallpaperWorkerMutex);
+        next = std::move(*m_wallpaperQueued);
         m_wallpaperQueued.reset();
       }
-      auto generated = decodeWallpaperPalette(key.path, key.scheme);
-      DeferredCall::callLater([this, alive, key = std::move(key), generated = std::move(generated)] mutable {
-        if (alive.expired()) {
-          return;
-        }
-        onWallpaperPaletteDecoded(key, std::move(generated));
+      auto generated = decodeWallpaperPalette(next.path, next.scheme);
+      DeferredCall::callLater([this, alive, next = std::move(next), generated = std::move(generated)] mutable {
+        if (!alive.expired()) onWallpaperPaletteDecoded(next, std::move(generated));
       });
-    }
+    });
   }
 
   void

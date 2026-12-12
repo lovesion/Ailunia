@@ -1296,6 +1296,7 @@ void Wallpaper::createInstance(const WaylandOutput& output) {
 
   instance->surface = std::make_unique<LayerSurface>(*m_wayland, std::move(surfaceConfig));
   instance->surface->setRenderContext(m_renderContext);
+  instance->surface->renderTarget().setReleaseSwapchainWhenIdle(true);
   instance->surface->setClickThrough(true);
 
   instance->sceneRoot = ui::node({});
@@ -1631,29 +1632,19 @@ void Wallpaper::updateRendererState(WallpaperInstance& instance) {
         }
     );
   }
-  const TextureHandle currentTexture = instance.currentImage.texture();
-  const TextureHandle nextTexture = instance.nextImage.texture();
+  const auto layer = [&wpConfig](WallpaperSourceKind kind, const Color& color, const TextureHandle& texture) {
+    const auto size = wallpaperImageSize(texture, wpConfig.fillMode);
+    return WallpaperLayer{kind, texture.id, color, size.x, size.y, texture.opaque};
+  };
+  const auto from = layer(instance.currentSourceKind, instance.currentColor, instance.currentImage.texture());
+  const auto to = layer(instance.nextSourceKind, instance.nextColor, instance.nextImage.texture());
   if (instance.surface != nullptr) {
-    const auto coversOpaquely =
-        [&wpConfig](WallpaperSourceKind kind, const Color& color, const TextureHandle& texture) {
-          if (kind == WallpaperSourceKind::Color) {
-            return color.a >= 1.0F;
-          }
-          // Center and Fit leave the surface outside the image to the fill; the other modes cover all of it.
-          const bool fillsSurface =
-              wpConfig.fillMode != WallpaperFillMode::Center && wpConfig.fillMode != WallpaperFillMode::Fit;
-          return fillsSurface && texture.opaque;
-        };
     // The fill spans the whole surface beneath every source, so either it or every source drawn now must be opaque.
-    const bool sourcesOpaque = coversOpaquely(instance.currentSourceKind, instance.currentColor, currentTexture)
-        && (!instance.transitioning || coversOpaquely(instance.nextSourceKind, instance.nextColor, nextTexture));
+    const bool sourcesOpaque = wallpaperCoversOpaquely(from, wpConfig.fillMode)
+        && (!instance.transitioning || wallpaperCoversOpaquely(to, wpConfig.fillMode));
     instance.surface->setOpaque(fillColor.a >= 1.0F || sourcesOpaque);
   }
-  wallpaperNode->setSources(
-      instance.currentSourceKind, currentTexture.id, instance.currentColor, instance.nextSourceKind, nextTexture.id,
-      instance.nextColor, static_cast<float>(currentTexture.width), static_cast<float>(currentTexture.height),
-      static_cast<float>(nextTexture.width), static_cast<float>(nextTexture.height)
-  );
+  wallpaperNode->setSources(from, to);
   wallpaperNode->setTransition(
       instance.activeTransition, transitionProgressForTime(instance.transitionTime), instance.transitionParams
   );

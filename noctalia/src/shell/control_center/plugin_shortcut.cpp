@@ -64,8 +64,10 @@ void PluginShortcut::start() {
     if (token == nullptr || !*token) {
       return;
     }
-    if (result.modulePathsKnown) {
-      m_scriptWatcher.setModulePaths(result.modulePaths);
+    if (!m_scriptWatcher.acceptDependencies(result)) {
+      return;
+    }
+    if (result.modulePathsKnown && !m_scriptWatcher.loadIncomplete()) {
       recordLoadedModuleMtimes(result.modulePaths);
     }
     handleResult(result);
@@ -79,20 +81,39 @@ void PluginShortcut::start() {
 
 void PluginShortcut::setupScriptWatch() {
   m_scriptWatcher.start(m_fileWatcher, m_sourcePath, [this] { reloadScript(); });
+  m_scriptWatcher.trackEntry(m_entryId, m_runtime);
 }
 
 void PluginShortcut::teardownScriptWatch() { m_scriptWatcher.stop(); }
 
 void PluginShortcut::onPanelClose() {
+  m_panelOpen = false;
   m_updateTimer.stop();
   teardownScriptWatch();
 }
 
 void PluginShortcut::onPanelOpen() {
+  m_panelOpen = true;
   if (m_runtime == nullptr) {
     return;
   }
-  if (sourceChangedSinceLoad()) {
+  bool changed = m_scriptWatcher.replacementNeedsReload() || m_scriptWatcher.loadIncomplete();
+  if (!changed && sourceChangedSinceLoad()) {
+    // An export may touch every timestamp without changing a single script.
+    // Refresh the metadata in that case without rerunning the tile's startup.
+    changed = !m_runtime->sourcesMatch(readFile(m_sourcePath));
+    if (!changed) {
+      recordLoadedSourceMtime();
+      for (auto& [path, stamp] : m_loadedModuleMtimes) {
+        std::error_code ec;
+        const auto now = std::filesystem::last_write_time(path, ec);
+        if (!ec) {
+          stamp = now;
+        }
+      }
+    }
+  }
+  if (changed) {
     reloadScript(false);
   } else {
     armTimer();
@@ -159,6 +180,7 @@ void PluginShortcut::resetPresentation() {
 }
 
 void PluginShortcut::reloadScript(bool notifyUser) {
+  m_sourcePath = m_scriptWatcher.entryPath();
   std::string code = readFile(m_sourcePath);
   auto name = m_sourcePath.filename().string();
   if (code.empty()) {
@@ -218,7 +240,7 @@ void PluginShortcut::handleResult(const scripting::ScriptResult& result) {
       armTimer();
     }
   }
-  if (changed) {
+  if (changed && m_panelOpen) {
     // The control center polls our state each update pass; kick one.
     PanelManager::instance().refresh();
   }
@@ -226,6 +248,10 @@ void PluginShortcut::handleResult(const scripting::ScriptResult& result) {
 
 void PluginShortcut::armTimer() {
   m_updateTimer.stop();
+  // Results from an in-flight update can change the interval after onPanelClose().
+  if (!m_panelOpen) {
+    return;
+  }
   auto alive = std::weak_ptr<bool>(m_alive);
   m_updateTimer.startRepeating(std::chrono::milliseconds(m_updateIntervalMs), [this, alive] {
     auto token = alive.lock();

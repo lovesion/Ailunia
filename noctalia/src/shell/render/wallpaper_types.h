@@ -69,6 +69,10 @@ struct WallpaperLayer {
   Color color = rgba(0.0F, 0.0F, 0.0F, 1.0F);
   float imageWidth = 0.0F;
   float imageHeight = 0.0F;
+  bool opaque = false; // All source texels have full alpha, independent of the background fill.
+
+  bool valid() const noexcept { return kind == WallpaperSourceKind::Color || texture.valid(); }
+  bool operator==(const WallpaperLayer&) const = default;
 };
 
 // All inputs for a single wallpaper draw: the two cross-faded layers plus

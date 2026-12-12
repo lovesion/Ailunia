@@ -94,7 +94,7 @@ private:
   void reloadImage();
   void handleScriptResult(const scripting::ScriptResult& result);
   void applyScriptPatch(const scripting::ScriptPatch& patch);
-  void applyUiTreePatch(const ui::UiTreeNode& patchTree);
+  void applyUiTreePatch(ui::UiTree tree);
   scripting::ScriptSnapshot makeScriptSnapshot() const;
   std::string focusedOutputName() const;
   void syncImage(Renderer& renderer);
@@ -152,7 +152,7 @@ private:
   // Preview layer for ui.dragSource ghosts (see create()).
   Node* m_dragOverlay = nullptr;
   ui::UiTreeReconciler m_reconciler;
-  std::optional<ui::UiTreeNode> m_tree;
+  ui::UiTree m_tree;
   bool m_warnedImperativeWhileDeclarative = false;
   ScriptColorState m_textColor;
   ScriptColorState m_glyphColor;

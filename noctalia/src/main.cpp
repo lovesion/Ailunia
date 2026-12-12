@@ -267,15 +267,25 @@ namespace {
 
 #ifdef NOCTALIA_USE_JEMALLOC
 // jemalloc reads this before its first allocation; the background thread runs
-// decay even while the shell is idle.
-const char* malloc_conf = "background_thread:true,narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:5000,lg_tcache_max:12";
+// decay even while the shell is idle. Avoid promoting sparse heap ranges
+// to huge pages again after the wallpaper decoder releases its buffers.
+const char* malloc_conf =
+    "background_thread:true,narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:5000,lg_tcache_max:12,thp:never";
 #endif
 
 int main(int argc, char* argv[]) {
   configureSharedLibrary();
 
 #if defined(__GLIBC__) && !defined(NOCTALIA_USE_JEMALLOC)
+#ifdef NOCTALIA_HAVE_ZUI
+  // Short-lived decode and script workers share one heap. Let large
+  // temporary images go back to the OS independently of that heap.
+  mallopt(M_ARENA_MAX, 1);
+  mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+  mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+#else
   mallopt(M_ARENA_MAX, 2);
+#endif
 #endif
 
   std::setlocale(LC_ALL, "");
@@ -312,7 +322,7 @@ int main(int argc, char* argv[]) {
       return noctalia::theme::runCli(argc, argv);
     }
     if (std::strcmp(argv[1], "msg") == 0) {
-      return noctalia::ipc::runCli(argc, argv);
+      return noctalia::ipc::runCli("ailunia msg", {argv + 2, static_cast<std::size_t>(argc - 2)});
     }
     if (std::strcmp(argv[1], "config") == 0) {
       return noctalia::config::runCli(argc, argv);

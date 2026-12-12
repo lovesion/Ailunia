@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 
@@ -11,11 +12,11 @@
 // code it will never run again (greeter, PAM, calendar, image decoders, plugins
 // that were opened once).
 //
-// Safety rule: a page is only released when /proc/self/pagemap reports it as
-// present and file-backed. A copy-on-write page of a private file mapping looks
-// identical in /proc/self/smaps, but madvise(MADV_DONTNEED) on it would restore
-// the unrelocated file contents (relocated .data.rel.ro, .fini_array) and the
-// next indirect call would crash.
+// Require a non-writable mapping with no anonymous, locked or swapped pages.
+// For data, require a font, fontconfig cache, dedicated glibc LC_COLLATE
+// table (CPU renderer), or private read-only ELF segment (never relocated
+// RELRO), and present file pages in /proc/self/pagemap.
+// Without pagemap only the existing executable-code fallback is available.
 namespace memory_trim {
 
   struct Result {
@@ -30,14 +31,28 @@ namespace memory_trim {
   // Release clean file pages. Cheap enough to run on a timer.
   Result trimFilePages();
 
-  // A shell redraws its bar clock continuously, so there is no reliable "quiet"
-  // window; reclaim on a plain interval instead.
-  constexpr auto kMinInterval = std::chrono::seconds(30);
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kInitialDelay = std::chrono::seconds(5);
+  constexpr auto kQuietDelay = std::chrono::seconds(4);
+  constexpr auto kMaxInterval = std::chrono::seconds(30);
+  constexpr auto kGraphicsInterval = std::chrono::seconds(5);
 
-  // Milliseconds until the next run, clamped for a poll() timeout. 0 means due.
-  int nextWakeMs(std::chrono::steady_clock::time_point lastRun);
+  // Collapse an entire burst into one reclaim after its last frame. The
+  // regular deadline still bounds retention when a clock ticks every second.
+  class Schedule {
+  public:
+    explicit Schedule(Clock::time_point now = Clock::now()) : m_periodic(now + kInitialDelay) {}
+    void rendered(Clock::time_point now) { m_quiet = now + kQuietDelay; }
+    Clock::time_point deadline() const { return std::min(m_quiet, m_periodic); }
+    int nextWakeMs(Clock::time_point now) const;
+    void maybeRun(Clock::time_point now);
 
-  // Purge the allocator and trim file pages when kMinInterval has passed.
-  void maybeRun(std::chrono::steady_clock::time_point& lastRun);
+  private:
+    Clock::time_point m_periodic;
+    Clock::time_point m_quiet = Clock::time_point::max();
+    // A busy bar should not defer retiring idle surfaces. This is a throttle
+    // on existing event-loop turns, never a reason to wake the process.
+    Clock::time_point m_nextGraphics = m_periodic;
+  };
 
 } // namespace memory_trim

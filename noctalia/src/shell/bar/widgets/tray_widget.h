@@ -56,6 +56,8 @@ public:
 
   void setHoverOverlayParent(Node* node) noexcept { m_hoverOverlayParent = node; }
   void setCapsuleCross(float cross) noexcept { m_capsuleCross = cross; }
+  // The bar owns the underlay. A sibling can move the tray after doLayout().
+  void layoutHoverOverlays();
   void setColorizeIcons(bool enabled);
   void create() override;
   bool wantsBarHoverHighlight() const noexcept override { return false; }
@@ -84,7 +86,6 @@ private:
   // lateral inset that adjacent single-icon capsules would contribute between their icons.
   float resolvedInlineEntryGap() const;
   void refreshAppIconColorization(Renderer& renderer);
-  void layoutHoverOverlays();
   void clearHoverOverlays();
   std::optional<ColorSpec> currentAppIconColorizeTint() const;
 

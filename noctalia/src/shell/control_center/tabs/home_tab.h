@@ -47,6 +47,7 @@ public:
   explicit HomeTab(const ControlCenterServices& services);
   ~HomeTab() override;
 
+  void onPanelOpen() override;
   std::unique_ptr<Flex> create() override;
   std::unique_ptr<Flex> createHeaderActions() override;
   void setActive(bool active) override;
@@ -166,7 +167,7 @@ private:
 
   GridView* m_shortcutsGrid = nullptr;
   std::vector<ShortcutPad> m_shortcutPads;
-  // Plugin config as of the last shortcut grid build. A plugin shortcut seeds its Luau
+  // Plugin config as of the last panel opening. A plugin shortcut seeds its Luau
   // runtime at construction, so a change here must block instance reuse.
   PluginsConfig m_lastPlugins;
 };

@@ -15,8 +15,10 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -960,7 +962,7 @@ namespace scripting {
 
     // `text` holds the file contents; std::nullopt parses from disk to keep toml++'s open-error text.
     std::optional<PluginManifest> parseManifest(
-        const std::filesystem::path& manifestPath, const std::optional<std::string>& text, std::string* error,
+        const std::filesystem::path& manifestPath, std::optional<std::string_view> text, std::string* error,
         std::vector<std::string>* problems
     ) {
       const auto fail = [error](std::string message) -> std::optional<PluginManifest> {
@@ -1058,9 +1060,11 @@ namespace scripting {
     // each config reload. Reading a manifest is cheap; parsing it is not, so reuse the parse while
     // the file's contents are unchanged.
     struct ManifestCacheEntry {
-      std::string contents;
-      std::optional<PluginManifest> manifest;
+      std::shared_ptr<const PluginManifestFile> file;
+      std::string invalidContents;
       std::string error;
+
+      const std::string& contents() const { return file ? file->contents : invalidContents; }
     };
 
     std::mutex& manifestCacheMutex() {
@@ -1075,38 +1079,81 @@ namespace scripting {
 
   } // namespace
 
-  std::optional<PluginManifest> parsePluginManifest(
-      const std::filesystem::path& manifestPath, std::string* error, std::vector<std::string>* problems
-  ) {
-    std::ifstream file(manifestPath, std::ios::binary);
-    if (!file || problems != nullptr) {
-      return parseManifest(manifestPath, std::nullopt, error, problems);
+  static std::shared_ptr<const PluginManifestFile>
+  readCachedManifest(const std::filesystem::path& manifestPath, std::ifstream& file, std::string* error) {
+    std::string contents;
+    try {
+      contents.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    } catch (const std::ios_base::failure& e) {
+      if (error != nullptr) {
+        *error = e.what();
+      }
+      return {};
     }
-    std::string contents{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 
     const std::string key = manifestPath.string();
+    const auto parent = manifestPath.parent_path();
+    struct stat st{};
+    const auto directoryId = ::stat(parent.empty() ? "." : parent.c_str(), &st) == 0
+        ? PluginDirectoryId{st.st_dev, st.st_ino} : PluginDirectoryId{};
     {
       std::scoped_lock lock(manifestCacheMutex());
-      if (const auto it = manifestCache().find(key); it != manifestCache().end() && it->second.contents == contents) {
-        if (!it->second.manifest.has_value() && error != nullptr) {
+      if (const auto it = manifestCache().find(key); it != manifestCache().end() && it->second.contents() == contents
+          && (!it->second.file || it->second.file->directoryId == directoryId)) {
+        if (!it->second.file && error != nullptr) {
           *error = it->second.error;
         }
-        return it->second.manifest;
+        return it->second.file;
       }
     }
 
-    std::string parseError;
-    auto manifest = parseManifest(manifestPath, contents, &parseError, nullptr);
+    ManifestCacheEntry entry;
+    if (auto manifest = parseManifest(manifestPath, contents, &entry.error, nullptr)) {
+      entry.file = std::make_shared<const PluginManifestFile>(
+          PluginManifestFile{parent, std::move(contents), std::move(*manifest), directoryId}
+      );
+    } else {
+      entry.invalidContents = std::move(contents);
+      if (error != nullptr) {
+        *error = entry.error;
+      }
+    }
+    auto result = entry.file;
     {
       std::scoped_lock lock(manifestCacheMutex());
-      manifestCache().insert_or_assign(
-          key, ManifestCacheEntry{.contents = std::move(contents), .manifest = manifest, .error = parseError}
-      );
+      manifestCache().insert_or_assign(key, std::move(entry));
     }
-    if (!manifest.has_value() && error != nullptr) {
-      *error = std::move(parseError);
+    return result;
+  }
+
+  std::shared_ptr<const PluginManifestFile>
+  readPluginManifestFile(const std::filesystem::path& manifestPath, std::string* error) {
+    std::ifstream file(manifestPath, std::ios::binary);
+    if (!file) {
+      // Let toml++ report its usual open error. Do not publish a revision without
+      // the original bytes, even if a replacement appears during the diagnostic.
+      if (error != nullptr) {
+        (void)parseManifest(manifestPath, std::nullopt, error, nullptr);
+      }
+      return {};
     }
-    return manifest;
+    return readCachedManifest(manifestPath, file, error);
+  }
+
+  std::optional<PluginManifest>
+  parseStagedPluginManifest(const std::filesystem::path& manifestPath, std::string* error) {
+    return parseManifest(manifestPath, std::nullopt, error, nullptr);
+  }
+
+  std::optional<PluginManifest> parsePluginManifest(
+      const std::filesystem::path& manifestPath, std::string* error, std::vector<std::string>* problems
+  ) {
+    std::ifstream input(manifestPath, std::ios::binary);
+    if (!input || problems != nullptr) {
+      return parseManifest(manifestPath, std::nullopt, error, problems);
+    }
+    auto file = readCachedManifest(manifestPath, input, error);
+    return file ? std::optional{file->manifest} : std::nullopt;
   }
 
   void mergePluginSettings(

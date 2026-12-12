@@ -57,12 +57,19 @@ namespace {
     return value != nullptr ? *value : def;
   }
 
+  bool unsupportedBarControl(const ui::UiTreeNode& node) {
+    return node.type == "input" || node.type == "select" || node.type == "scroll";
+  }
+
+  bool needsBarFiltering(const ui::UiTreeNode& node) {
+    return unsupportedBarControl(node) || std::ranges::any_of(node.children, needsBarFiltering);
+  }
+
   // The bar surface never takes keyboard focus and clips to bar thickness, so
   // keyboard/scroll controls cannot work in a bar tree. Removes them in place,
   // recording each dropped type; returns false when `node` itself is dropped.
   bool filterUnsupportedBarControls(ui::UiTreeNode& node, std::vector<std::string>& dropped) {
-    const bool unsupported = node.type == "input" || node.type == "select" || node.type == "scroll";
-    if (unsupported) {
+    if (unsupportedBarControl(node)) {
       if (std::ranges::find(dropped, node.type) == dropped.end()) {
         dropped.push_back(node.type);
       }
@@ -374,13 +381,14 @@ void PluginWidget::doLayout(Renderer& renderer, float containerWidth, float cont
 
   m_flex->setDirection(m_isVertical ? FlexDirection::Vertical : FlexDirection::Horizontal);
 
-  if (m_tree.has_value() && m_uiHost != nullptr) {
+  if (m_tree && m_uiHost != nullptr) {
     m_uiHost->setDirection(m_isVertical ? FlexDirection::Vertical : FlexDirection::Horizontal);
     m_reconciler.setScale(contentScale());
     m_reconciler.setFontScale(fontScaleMultiplier());
     m_reconciler.setTextDefaults(labelFontFamily(), labelFontWeight());
     m_reconciler.setColorDefaults(widgetForegroundOr(fallback), widgetIconColorOr(fallback));
     m_reconciler.reconcile(*m_uiHost, *m_tree, renderer);
+    applyCommonGlyphVisibility();
     m_uiHost->layout(renderer);
     if (m_area) {
       m_area->setSize(m_uiHost->width(), m_uiHost->height());
@@ -719,8 +727,8 @@ void PluginWidget::handleScriptResult(const scripting::ScriptResult& result) {
 }
 
 void PluginWidget::applyScriptPatch(const scripting::ScriptPatch& patch) {
-  if (patch.uiTree.has_value()) {
-    applyUiTreePatch(*patch.uiTree);
+  if (patch.uiTree) {
+    applyUiTreePatch(patch.uiTree);
   }
   const bool imperativeContent = patch.text.has_value()
       || patch.glyph.has_value()
@@ -728,7 +736,7 @@ void PluginWidget::applyScriptPatch(const scripting::ScriptPatch& patch) {
       || patch.fontFamily.has_value()
       || patch.textColor.has_value()
       || patch.glyphColor.has_value();
-  if (m_tree.has_value() && imperativeContent && !m_warnedImperativeWhileDeclarative) {
+  if (m_tree && imperativeContent && !m_warnedImperativeWhileDeclarative) {
     m_warnedImperativeWhileDeclarative = true;
     kLog.warn(
         "plugin widget '{}': setText/setGlyph/setImage/setFont/setColor have no visible effect while a render() tree "
@@ -765,14 +773,19 @@ void PluginWidget::applyScriptPatch(const scripting::ScriptPatch& patch) {
   }
 }
 
-void PluginWidget::applyUiTreePatch(const ui::UiTreeNode& patchTree) {
+void PluginWidget::applyUiTreePatch(ui::UiTree tree) {
   if (m_uiHost == nullptr || m_flex == nullptr) {
     return;
   }
-  ui::UiTreeNode filtered = patchTree;
   std::vector<std::string> dropped;
-  const bool rootAllowed = filterUnsupportedBarControls(filtered, dropped);
-  const bool changed = !m_tree.has_value() || filtered != *m_tree;
+  bool rootAllowed = true;
+  if (needsBarFiltering(*tree)) {
+    // Never remove controls from the runtime's replay snapshot.
+    auto filtered = std::make_shared<ui::UiTreeNode>(*tree);
+    rootAllowed = filterUnsupportedBarControls(*filtered, dropped);
+    tree = std::move(filtered);
+  }
+  const bool changed = !rootAllowed || ui::adoptTree(m_tree, tree);
   if (!dropped.empty() && changed) {
     std::string typeList;
     for (const auto& type : dropped) {
@@ -786,7 +799,6 @@ void PluginWidget::applyUiTreePatch(const ui::UiTreeNode& patchTree) {
   if (!rootAllowed || !changed) {
     return;
   }
-  m_tree = std::move(filtered);
   m_flex->setVisible(false);
   m_uiHost->setVisible(true);
   m_dirty = true;

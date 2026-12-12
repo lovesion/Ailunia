@@ -86,7 +86,9 @@ void main() {
         float spread = 0.5 - 0.5 * erf(d / (sigma * 1.4142136));
         color = premultiply(unpackUnorm4x8(o.fill)) * spread;
     } else {
-        vec2 uv = mix(o.source.xy, o.source.zw, clamp(local / size, 0.0, 1.0));
+        vec2 pos = local / size;
+        if ((o.flags & flag_repeat) == 0u) pos = clamp(pos, 0.0, 1.0);
+        vec2 uv = mix(o.source.xy, o.source.zw, pos);
         vec4 texel = fetch(o.texture_index, vec3(uv, float(o.layer)));
         if (o.kind == kind_mask) {
             vec2 inside = step(vec2(0.0), local) * step(local, size);
@@ -96,8 +98,13 @@ void main() {
         } else if (o.kind == kind_erase) {
             // Destination-out: only alpha matters; bypass the node opacity so a
             // fading overlay cannot make the erase a no-op.
-            result = vec4(0.0, 0.0, 0.0, max(texel.a, texel.r));
-            return;
+            color = vec4(0.0, 0.0, 0.0, max(texel.a, texel.r) * float(d <= 0.0));
+        } else if (o.kind == kind_picture && all(equal(o.radii, vec4(0.0)))) {
+            vec2 pixel = max(fwidth(local), vec2(0.0001));
+            vec2 near = clamp(0.5 + local / pixel, 0.0, 1.0);
+            vec2 far = clamp(0.5 + (local - size) / pixel, 0.0, 1.0);
+            vec2 overlap = near - far;
+            color = texel * (overlap.x * overlap.y);
         } else {
             color = texel * cover(d);
         }
@@ -114,5 +121,9 @@ void main() {
     float light = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
     vec2 tone = o.tone * swing;
     color.rgb = clamp(mix(vec3(light), color.rgb, tone.x) * tone.y, vec3(0.0), vec3(color.a));
-    result = color * alpha;
+    if (o.kind == kind_picture && (o.flags & flag_gradient) != 0u) {
+        vec4 scrim = paint(o, size);
+        color.rgb = color.rgb * (1.0 - scrim.a) + color.a * scrim.rgb;
+    }
+    result = o.kind == kind_erase ? color : color * alpha;
 }

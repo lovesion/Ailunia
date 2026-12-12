@@ -1,13 +1,91 @@
 #include "shell/desktop/desktop_widget_layout.h"
+#include "shell/desktop/desktop_widgets_host.h"
 #include "shell/lockscreen/lockscreen_login_box.h"
+#include "shell/wallpaper/wallpaper_geometry.h"
 #include "tests/test_check.h"
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <utility>
 #include <vector>
 
+class DesktopWidgetsHostTestAccess {
+public:
+  static void checkMaskRetries() {
+    using Clock = std::chrono::steady_clock;
+    SharedTextureCache cache;
+    DesktopWidgetsHost host;
+    const std::string output = "DP-1";
+    OutputWallpaperMaskMap requested{{output, {.ownerId = 17, .path = "mask", .wallpaperPath = "wall"}}};
+    // Equal upload sizes can hide a mismatch. Inject decode results without a GPU or a live Wayland connection.
+    const TextureHandle wall{TextureId(1), 1000, 562, 2000, 1125};
+    const TextureHandle wrong{TextureId(2), 1000, 562, 3840, 2160};
+    const TextureHandle fixed{TextureId(3), 2000, 1125, 2000, 1125};
+    auto& loaded = host.m_wallpaperMasks[output];
+    loaded.descriptor = requested.at(output);
+    host.checkWallpaperMaskDimensions(output, loaded, {}, wall);
+    TEST_CHECK(!loaded.validated && !loaded.retryAfter);
+    const auto before = Clock::now();
+    host.checkWallpaperMaskDimensions(output, loaded, wrong, wall);
+    TEST_CHECK(!loaded.validated && loaded.retryAfter && *loaded.retryAfter >= before + std::chrono::seconds(5));
+    host.setWallpaperMasks(requested, "DP-2");
+    host.refreshWallpaperMasks();
+    TEST_CHECK(!loaded.republished && !loaded.retry.active());
+
+    // One pending publication suffices. Further ones must not postpone its deadline.
+    const auto deadline = loaded.retryAfter;
+    host.setWallpaperMasks(requested, output);
+    TEST_CHECK(loaded.retry.active());
+    host.setWallpaperMasks(requested, output);
+    TEST_CHECK(loaded.retry.active() && loaded.retryAfter == deadline);
+    host.setWallpaperMasks({});
+    TEST_CHECK(host.m_wallpaperMasks.empty() && TimerManager::instance().pollTimeoutMs() == -1);
+
+    auto& pending = host.m_wallpaperMasks[output];
+    pending.descriptor = requested.at(output);
+    host.setWallpaperMasks(requested, output);
+    TEST_CHECK(pending.republished && !pending.retry.active());
+    host.checkWallpaperMaskDimensions(output, pending, wrong, wall);
+    TEST_CHECK(pending.retry.active());
+    requested.at(output).ownerId = 18;
+    host.setWallpaperMasks(requested, output);
+    TEST_CHECK(host.m_wallpaperMasks.empty() && TimerManager::instance().pollTimeoutMs() == -1);
+
+    auto& retry = host.m_wallpaperMasks[output];
+    retry.descriptor = requested.at(output);
+    retry.retryAfter = Clock::now();
+    host.setWallpaperMasks(requested, output);
+    TEST_CHECK(TimerManager::instance().pollTimeoutMs() == 0);
+    TimerManager::instance().tick();
+    TEST_CHECK(!retry.retry.active() && retry.republished); // Output unavailable when the retry came due.
+    host.refreshWallpaperMasks();
+    TEST_CHECK(retry.retry.active());
+    TimerManager::instance().tick();
+    TEST_CHECK(!retry.retry.active());
+    host.m_textureCache = &cache;
+    host.loadWallpaperMask(output, retry);
+    TEST_CHECK(!retry.republished && !retry.retryAfter);
+    host.checkWallpaperMaskDimensions(output, retry, fixed, wall);
+    host.setWallpaperMasks(requested, output);
+    TEST_CHECK(retry.validated && !retry.retry.active());
+  }
+};
+
 namespace {
+
+  void checkMaskGeometry() {
+    TextureHandle reduced{TextureId(1), 960, 540, 3840, 2160};
+    for (auto mode : {WallpaperFillMode::Center, WallpaperFillMode::Repeat}) {
+      const auto size = wallpaperImageSize(reduced, mode);
+      TEST_CHECK(size.x == 3840 && size.y == 2160);
+    }
+    const auto span = wallpaperImageSize(reduced, WallpaperFillMode::Span);
+    TEST_CHECK(span.x == 960 && span.y == 540);
+    reduced.sourceWidth = 0;
+    const auto fallback = wallpaperImageSize(reduced, WallpaperFillMode::Repeat);
+    TEST_CHECK(fallback.x == 960 && fallback.y == 540);
+  }
 
   WaylandOutput makeOutput(std::string connector, std::string model, std::string serial, int width, int height) {
     static char outputToken;
@@ -204,6 +282,8 @@ namespace {
 } // namespace
 
 int main() {
+  DesktopWidgetsHostTestAccess::checkMaskRetries();
+  checkMaskGeometry();
   checkSelection();
   checkPlacementAcrossDocking();
   checkLoginBoxes();

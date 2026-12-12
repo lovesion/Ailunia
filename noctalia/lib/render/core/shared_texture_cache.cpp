@@ -146,8 +146,6 @@ SharedTextureCache::SharedTextureCache() {
   if (m_eventFd < 0) {
     kLog.warn("failed to create eventfd; wallpaper textures will never finish loading");
   }
-  // One worker: wallpapers decode to hundreds of MB each, and they are requested one at a time anyway.
-  m_worker = std::thread([this] { workerLoop(); });
 }
 
 SharedTextureCache::~SharedTextureCache() {
@@ -159,14 +157,7 @@ SharedTextureCache::~SharedTextureCache() {
     }
   }
 
-  {
-    std::scoped_lock lock(m_queueMutex);
-    m_shutdown.store(true);
-  }
-  m_queueCv.notify_all();
-  if (m_worker.joinable()) {
-    m_worker.join();
-  }
+  m_decodes.stop();
 
   // Textures uploaded into consumer backends die with those backends' contexts. Best-effort for the shared ones: if
   // the context can't be bound (lost on resume), the GL textures are already gone.
@@ -567,7 +558,9 @@ void SharedTextureCache::requestDecode(const SharedTextureRequest& request) {
     std::scoped_lock lock(m_queueMutex);
     m_jobQueue.push_back(request);
   }
-  m_queueCv.notify_one();
+  // One decoder for large wallpapers. A previous batch may consume this
+  // request if several outputs configure before the work starts.
+  m_decodes.post([this] { decodeBatch(); });
 }
 
 void SharedTextureCache::cancelDecodeIfUnused(const SharedTextureRequest& request) {
@@ -618,7 +611,7 @@ void SharedTextureCache::upload(
   }
   uploadPixels(
       key, entry, image.pixels.data(), image.width, image.height, image.sourceWidth, image.sourceHeight, image.opaque,
-      image.mipmap, image.packedOpaque
+      image.mipmap, image.zuiBackup.get()
   );
   if (entry.state != EntryState::Ready || !entry.mipmapped) {
     return;
@@ -655,7 +648,7 @@ void SharedTextureCache::upload(
 
 void SharedTextureCache::uploadPixels(
     const EntryKey& key, Entry& entry, const std::uint8_t* pixels, int width, int height, int sourceWidth,
-    int sourceHeight, bool opaque, bool mipmap, const std::vector<std::uint8_t>& packedOpaque
+    int sourceHeight, bool opaque, bool mipmap, const ZuiTextureData* zuiBackup
 ) {
   if (!makeCurrentFor(key)) {
     return;
@@ -664,13 +657,13 @@ void SharedTextureCache::uploadPixels(
   const bool mask = !key.prepared && key.request.kind == SharedTextureKind::AlphaMask;
   TextureHandle handle;
 #ifdef NOCTALIA_HAVE_ZUI
-  if (!packedOpaque.empty()) {
+  if (zuiBackup) {
     if (auto* zui = dynamic_cast<ZuiTextureManager*>(manager)) {
-      handle = zui->loadPackedOpaque(packedOpaque, width, height);
+      handle = zui->loadOpaque(*zuiBackup);
     }
   }
 #else
-  (void)packedOpaque;
+  (void)zuiBackup;
 #endif
   if (!handle.valid()) {
     handle = mask
@@ -686,6 +679,11 @@ void SharedTextureCache::uploadPixels(
     entry.state = EntryState::Failed;
     return;
   }
+  // Coverage, layout and cross-output reuse use the requested dimensions.
+  // Only the private zui replay copy may already be at atlas resolution.
+  int w = handle.width, h = handle.height;
+  handle.width = width;
+  handle.height = height;
   handle.sourceWidth = sourceWidth;
   handle.sourceHeight = sourceHeight;
   handle.opaque = opaque;
@@ -693,7 +691,6 @@ void SharedTextureCache::uploadPixels(
   entry.state = EntryState::Ready;
   entry.mipmapped = mipmap;
   entry.residentBytes = 0;
-  int w = width, h = height;
   do {
     entry.residentBytes += static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * (mask ? 1U : 4U);
     if (!mipmap || !TextureManager::globalMipmapsEnabled() || (w == 1 && h == 1)) {
@@ -745,95 +742,92 @@ bool SharedTextureCache::makeCurrentFor(const EntryKey& key) {
   return m_sharedGl->makeCurrentSurfaceless();
 }
 
-void SharedTextureCache::workerLoop() {
-  while (true) {
-    // Every queued request for the same file shares one decode; each coverage gets its own reduction.
-    std::vector<SharedTextureRequest> batch;
-    {
-      std::unique_lock lock(m_queueMutex);
-      m_queueCv.wait(lock, [this] { return m_shutdown.load() || !m_jobQueue.empty(); });
-      if (m_shutdown.load()) {
-        return;
-      }
-      batch.push_back(std::move(m_jobQueue.front()));
-      m_jobQueue.pop_front();
-      for (auto it = m_jobQueue.begin(); it != m_jobQueue.end();) {
-        if (it->path == batch.front().path && it->kind == batch.front().kind) {
-          batch.push_back(std::move(*it));
-          it = m_jobQueue.erase(it);
-        } else {
-          ++it;
-        }
+void SharedTextureCache::decodeBatch() {
+  // Every queued request for the same file shares one decode; each coverage gets its own reduction.
+  std::vector<SharedTextureRequest> batch;
+  {
+    std::scoped_lock lock(m_queueMutex);
+    if (m_jobQueue.empty()) {
+      return;
+    }
+    batch.push_back(std::move(m_jobQueue.front()));
+    m_jobQueue.pop_front();
+    for (auto it = m_jobQueue.begin(); it != m_jobQueue.end();) {
+      if (it->path == batch.front().path && it->kind == batch.front().kind) {
+        batch.push_back(std::move(*it));
+        it = m_jobQueue.erase(it);
+      } else {
+        ++it;
       }
     }
+  }
 
-    const std::string& path = batch.front().path;
-    auto loaded = loadImageFile(path);
-    if (!loaded) {
-      kLog.warn("failed to decode {} ({})", ImageSourceLog::describe(path), loaded.error());
-      pushResult(DecodedImage{.requests = std::move(batch), .failed = true});
+  const std::string& path = batch.front().path;
+  auto loaded = loadImageFile(path);
+  if (!loaded) {
+    kLog.warn("failed to decode {} ({})", ImageSourceLog::describe(path), loaded.error());
+    pushResult(DecodedImage{.requests = std::move(batch), .failed = true});
+    return;
+  }
+
+  const int sourceWidth = loaded->width;
+  const int sourceHeight = loaded->height;
+  const bool alphaMask = batch.front().kind == SharedTextureKind::AlphaMask;
+  if (alphaMask) {
+    packFirstChannel(loaded->rgba, sourceWidth, sourceHeight);
+  }
+  // Averaging fully opaque pixels stays fully opaque, so the source answer holds for every reduction.
+  const bool opaque = !alphaMask && allOpaque(loaded->rgba);
+
+  // Smallest reduction first, so each level is copied out before the buffer is halved further. Requests that reduce
+  // to the same level share one result and one upload.
+  const auto levelOf = [sourceWidth, sourceHeight](const SharedTextureRequest& request) {
+    return reductionLevel(sourceWidth, sourceHeight, request.coverage);
+  };
+  std::ranges::sort(batch, {}, levelOf);
+  std::vector<std::uint8_t> pixels = std::move(loaded->rgba);
+  int width = sourceWidth;
+  int height = sourceHeight;
+  int level = 0;
+  for (std::size_t begin = 0; begin < batch.size();) {
+    const int target = levelOf(batch[begin]);
+    std::size_t end = begin + 1;
+    while (end < batch.size() && levelOf(batch[end]) == target) {
+      ++end;
+    }
+    for (; level < target; ++level) {
+      halveInPlace(pixels, width, height, alphaMask ? 1 : 4);
+    }
+    DecodedImage image{
+        .width = width,
+        .height = height,
+        .sourceWidth = sourceWidth,
+        .sourceHeight = sourceHeight,
+        .opaque = opaque,
+    };
+    for (std::size_t i = begin; i < end; ++i) {
+      // Coverage is the smallest size the texture is drawn at, so one no larger than its coverage is never
+      // minified and its lower mip levels would go unused.
+      const TextureCoverage& coverage = batch[i].coverage;
+      image.mipmap = image.mipmap || coverage.empty() || width > coverage.width || height > coverage.height;
+      image.requests.push_back(std::move(batch[i]));
+    }
+    begin = end;
+    if (begin < batch.size()) {
+      image.pixels = pixels;
+      pushResult(std::move(image));
       continue;
     }
-
-    const int sourceWidth = loaded->width;
-    const int sourceHeight = loaded->height;
-    const bool alphaMask = batch.front().kind == SharedTextureKind::AlphaMask;
-    if (alphaMask) {
-      packFirstChannel(loaded->rgba, sourceWidth, sourceHeight);
-    }
-    // Averaging fully opaque pixels stays fully opaque, so the source answer holds for every reduction.
-    const bool opaque = !alphaMask && allOpaque(loaded->rgba);
-
-    // Smallest reduction first, so each level is copied out before the buffer is halved further. Requests that reduce
-    // to the same level share one result and one upload.
-    const auto levelOf = [sourceWidth, sourceHeight](const SharedTextureRequest& request) {
-      return reductionLevel(sourceWidth, sourceHeight, request.coverage);
-    };
-    std::ranges::sort(batch, {}, levelOf);
-    std::vector<std::uint8_t> pixels = std::move(loaded->rgba);
-    int width = sourceWidth;
-    int height = sourceHeight;
-    int level = 0;
-    for (std::size_t begin = 0; begin < batch.size();) {
-      const int target = levelOf(batch[begin]);
-      std::size_t end = begin + 1;
-      while (end < batch.size() && levelOf(batch[end]) == target) {
-        ++end;
-      }
-      for (; level < target; ++level) {
-        halveInPlace(pixels, width, height, alphaMask ? 1 : 4);
-      }
-      DecodedImage image{
-          .width = width,
-          .height = height,
-          .sourceWidth = sourceWidth,
-          .sourceHeight = sourceHeight,
-          .opaque = opaque,
-      };
-      for (std::size_t i = begin; i < end; ++i) {
-        // Coverage is the smallest size the texture is drawn at, so one no larger than its coverage is never
-        // minified and its lower mip levels would go unused.
-        const TextureCoverage& coverage = batch[i].coverage;
-        image.mipmap = image.mipmap || coverage.empty() || width > coverage.width || height > coverage.height;
-        image.requests.push_back(std::move(batch[i]));
-      }
-      begin = end;
-      if (begin < batch.size()) {
-        image.pixels = pixels;
-        pushResult(std::move(image));
-        continue;
-      }
-      image.pixels = std::move(pixels);
-      pushResult(std::move(image));
-      break;
-    }
+    image.pixels = std::move(pixels);
+    pushResult(std::move(image));
+    break;
   }
 }
 
 void SharedTextureCache::pushResult(DecodedImage image) {
 #ifdef NOCTALIA_HAVE_ZUI
   if (image.opaque && defaultRenderBackendUsesZui()) {
-    image.packedOpaque = ZuiTextureManager::packOpaque(image.pixels);
+    image.zuiBackup = ZuiTextureManager::prepareOpaque(image.pixels, image.width, image.height);
   }
 #endif
   {

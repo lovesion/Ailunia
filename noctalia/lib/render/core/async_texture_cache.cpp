@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <sys/eventfd.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -62,7 +63,8 @@ void AsyncTextureCache::ReadySubscription::disconnect() {
   m_id = 0;
 }
 
-AsyncTextureCache::AsyncTextureCache() {
+AsyncTextureCache::AsyncTextureCache()
+    : m_decodes("ail-texture", std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2U, kMinWorkers, kMaxWorkers)) {
   m_ownedTextureManager = createDefaultTextureManager();
   m_textureManager = m_ownedTextureManager.get();
 
@@ -70,30 +72,13 @@ AsyncTextureCache::AsyncTextureCache() {
   if (m_eventFd < 0) {
     kLog.warn("failed to create eventfd; async texture cache notifications will be disabled");
   }
-
-  const unsigned hc = std::thread::hardware_concurrency();
-  const std::size_t suggested = hc == 0U ? kMinWorkers : std::max<std::size_t>(kMinWorkers, hc / 2U);
-  const std::size_t workerCount = std::clamp<std::size_t>(suggested, kMinWorkers, kMaxWorkers);
-  m_workers.reserve(workerCount);
-  for (std::size_t i = 0; i < workerCount; ++i) {
-    m_workers.emplace_back([this] { workerLoop(); });
-  }
 }
 
 AsyncTextureCache::~AsyncTextureCache() {
   m_lifetimeToken.reset();
   m_readyListeners.clear();
 
-  {
-    std::scoped_lock lock(m_queueMutex);
-    m_shutdown.store(true);
-  }
-  m_queueCv.notify_all();
-  for (auto& worker : m_workers) {
-    if (worker.joinable()) {
-      worker.join();
-    }
-  }
+  m_decodes.stop();
 
   if (!m_entries.empty()) {
     makeCurrent();
@@ -166,15 +151,10 @@ TextureHandle AsyncTextureCache::acquire(const ImageDecodeRequest& request) {
     return entry.handle;
   }
 
-  {
-    std::scoped_lock lock(m_queueMutex);
-    m_canceled.erase(request);
-    if (!m_inFlight.contains(request)) {
-      m_inFlight.insert(request);
-      m_jobQueue.push_back(request);
-    }
+  m_canceled.erase(request);
+  if (m_inFlight.insert(request).second) {
+    m_decodes.post([this, request] { pushResult(decode(request)); });
   }
-  m_queueCv.notify_one();
   return {};
 }
 
@@ -211,11 +191,8 @@ void AsyncTextureCache::release(const ImageDecodeRequest& request) {
     return;
   }
 
-  {
-    std::scoped_lock lock(m_queueMutex);
-    if (m_inFlight.contains(request)) {
-      m_canceled.insert(request);
-    }
+  if (m_inFlight.contains(request)) {
+    m_canceled.insert(request);
   }
 
   m_entries.erase(it);
@@ -260,16 +237,8 @@ void AsyncTextureCache::dispatch(const std::vector<pollfd>& fds, std::size_t sta
   bool madeCurrent = false;
 
   for (auto& job : jobs) {
-    bool dropped = false;
-    {
-      std::scoped_lock lock(m_queueMutex);
-      m_inFlight.erase(job.request);
-      if (auto canceled = m_canceled.find(job.request); canceled != m_canceled.end()) {
-        m_canceled.erase(canceled);
-        dropped = true;
-      }
-    }
-    if (dropped) {
+    m_inFlight.erase(job.request);
+    if (m_canceled.erase(job.request) != 0) {
       continue;
     }
 
@@ -413,23 +382,6 @@ AsyncTextureCache::DecodedJob AsyncTextureCache::decode(const ImageDecodeRequest
   result.sourceWidth = loaded->sourceWidth;
   result.sourceHeight = loaded->sourceHeight;
   return result;
-}
-
-void AsyncTextureCache::workerLoop() {
-  while (true) {
-    ImageDecodeRequest request;
-    {
-      std::unique_lock<std::mutex> lock(m_queueMutex);
-      m_queueCv.wait(lock, [this] { return m_shutdown.load() || !m_jobQueue.empty(); });
-      if (m_shutdown.load()) {
-        return;
-      }
-      request = std::move(m_jobQueue.front());
-      m_jobQueue.pop_front();
-    }
-
-    pushResult(decode(request));
-  }
 }
 
 void AsyncTextureCache::signalMain() {

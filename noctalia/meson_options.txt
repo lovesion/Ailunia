@@ -1,5 +1,6 @@
 option('tests', type: 'feature', value: 'auto', description: 'Build unit tests (auto: on for unsanitized debug builds)')
 option('zui', type: 'boolean', value: true, description: 'Link the Ailunia zui (Zig/Vulkan) renderer shim')
+option('cpu_renderer', type: 'boolean', value: false, description: 'Experimental Cairo/Wayland SHM implementation of the zui ABI (requires -Dzui=true)')
 option('pam_service', type: 'string', value: 'login', description: 'PAM service the lock screen authenticates against')
 option('jemalloc', type: 'feature', value: 'auto', description: 'Use jemalloc on glibc builds')
 option(

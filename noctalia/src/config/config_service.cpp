@@ -1578,7 +1578,7 @@ void ConfigService::deepMerge(toml::table& base, const toml::table& overlay) {
   }
 }
 
-void ConfigService::loadAll() {
+void ConfigService::loadAll(ValidationPlugins* plugins) {
   noctalia::profiling::ScopedTimer parseTimer(kLog, "reload: parse (loadAll)");
   m_effectiveOverrideCache.clear();
 
@@ -1719,7 +1719,7 @@ void ConfigService::loadAll() {
   schema::Diagnostics diagnostics;
   if (semanticError.empty()) {
     try {
-      diagnostics = noctalia::config::validateMergedConfig(merged, origins);
+      diagnostics = noctalia::config::validateMergedConfig(merged, origins, plugins);
       std::size_t errorCount = 0;
       for (const auto& entry : diagnostics.entries) {
         if (entry.severity == schema::Diagnostics::Severity::Error) {
@@ -1768,7 +1768,7 @@ void ConfigService::loadAll() {
     if (sidecarNeedsPersist) {
       toml::table previousOverrides = m_overridesTable;
       m_overridesTable = std::move(effectiveOverrides);
-      if (!writeOverridesToFile()) {
+      if (!writeOverridesToFile({}, plugins)) {
         kLog.warn("failed to persist migrated config overrides to {}", m_overridesPath);
         m_overridesTable = std::move(previousOverrides);
       }

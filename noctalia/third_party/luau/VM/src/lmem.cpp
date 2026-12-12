@@ -33,7 +33,7 @@ LUAU_FASTFLAG(LuauBufferCage)
  *
  * The heap layout for these two allocation types is a bit different.
  *
- * All GCO are allocated in pages, which is a block of memory of ~16K in size that has a page header
+ * All GCO are allocated in pages, each a block of memory that has a page header
  * (lua_Page). Each page contains 1..N blocks of the same size, where N is selected to fill the page
  * completely. This amortizes the allocation cost and increases locality. Each GCO block starts with
  * the GC header (GCheader) which contains the object type, mark bits and other GC metadata. If the
@@ -46,8 +46,7 @@ LUAU_FASTFLAG(LuauBufferCage)
  * entire page's worth of objects. For this reason it's also important that freed GCO blocks keep the
  * GC header intact and accessible (with type = NIL) so that the sweeper can access it.
  *
- * Some GCOs are too large to fit in a 16K page without excessive fragmentation (the size threshold is
- * currently 512 bytes); in this case, we allocate a dedicated small page with just a single block's worth
+ * Some GCOs exceed the size class limit. In this case, we allocate a dedicated page with just a single block's worth
  * storage space, but that requires allocating an extra page header. In effect large GCOs are a little bit
  * less memory efficient, but this allows us to uniformly sweep small and large GCOs using page lists.
  *
@@ -144,8 +143,10 @@ const size_t kLargePageThreshold = 512; // larger pages are used for objects lar
 // allow external allocators to allocate them without wasting space due to rounding introduced by their heap meta data
 const size_t kExternalAllocatorMetaDataReduction = 24;
 
-const size_t kSmallPageSize = 16 * 1024 - kExternalAllocatorMetaDataReduction;
-const size_t kLargePageSize = 32 * 1024 - kExternalAllocatorMetaDataReduction;
+// Ailunia runs one isolated VM per plugin entry. Most size classes have
+// only a few live objects per VM, so avoid reserving a 16/32 KiB slab for each.
+const size_t kSmallPageSize = 4 * 1024 - kExternalAllocatorMetaDataReduction;
+const size_t kLargePageSize = 8 * 1024 - kExternalAllocatorMetaDataReduction;
 
 const size_t kBlockHeader = sizeof(double) > sizeof(void*) ? sizeof(double) : sizeof(void*); // suitable for aligning double & void* on all platforms
 const size_t kGCOLinkOffset = (sizeof(GCheader) + sizeof(void*) - 1) & ~(sizeof(void*) - 1); // GCO pages contain freelist links after the GC header

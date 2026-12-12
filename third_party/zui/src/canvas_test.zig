@@ -585,3 +585,54 @@ test "glass group records effect out of line and preserves 64-byte instance stri
     try std.testing.expectEqual(@as(usize, 1), s.now.effects.items.len);
     try std.testing.expect(s.now.nodes.items[0].hasBackdrop());
 }
+
+test "one repeat instance spans fractional tiles and participates in layer damage" {
+    var t = try Textures.init(std.testing.allocator);
+    defer t.deinit();
+    const data: [5 * 3 * 4]u8 = @splat(255);
+    const pix: zui.Pixels = .{ .format = .rgba8, .width = 5, .height = 3, .bytes = &data };
+    try t.storeFullRes("repeat", pix, .{ .repeat = true }, 8192);
+    const idx = t.pictures.get("repeat").?.texture;
+    try std.testing.expect(t.repeats(idx));
+    t.sent(t.uploads.orderedRemove(0));
+    var s = Scene.init(std.testing.allocator, &t, 0);
+    defer s.deinit();
+    const rect: zui.Rect = .{ .w = 1500, .h = 923 };
+    var photo: zui.Item = .{ .picture = .{
+        .key = "repeat", .rect = rect, .tile_count = .{ 300, 2.125 },
+    } };
+    s.begin();
+    s.item(1, photo);
+    s.end();
+    try std.testing.expectEqual(1, s.now.instances.items.len);
+    const first = s.now.instances.items[0];
+    try std.testing.expectEqual([2]f32{ 300, 2.125 }, @as([2]f32, @bitCast(first.source)));
+    const hash = s.now.items.items[0].hash;
+    photo.picture.tile_count = .{ 300, 2.25 };
+    s.begin();
+    s.item(1, photo);
+    s.end();
+    try std.testing.expect(s.now.items.items[0].hash != hash);
+    photo.picture.erase = true;
+    photo.picture.flip_y = true;
+    s.begin();
+    s.item(1, photo);
+    s.end();
+    try std.testing.expectEqual(1, s.now.instances.items.len);
+    const erase = s.now.instances.items[0];
+    try std.testing.expect(erase.kind == .erase and erase.flags == first.flags);
+    try std.testing.expectEqual([2]f32{ 300, -2.25 }, @as([2]f32, @bitCast(erase.source)));
+    t.drop("repeat");
+    try t.storeFullRes("ordinary", pix, .{}, 8192);
+    try std.testing.expectEqual(idx, t.pictures.get("ordinary").?.texture);
+    try std.testing.expect(!t.repeats(idx));
+    t.sent(t.uploads.orderedRemove(0));
+    photo.picture.key = "ordinary";
+    s.begin();
+    s.item(1, photo);
+    s.item(2, .{ .picture = .{ .key = "ordinary", .rect = rect } });
+    s.end();
+    try std.testing.expectEqual(1, s.now.instances.items.len);
+    try std.testing.expectEqual(0, s.now.instances.items[0].flags);
+    try std.testing.expectEqual([4]u16{ 0, 0, 65535, 65535 }, s.now.instances.items[0].source);
+}

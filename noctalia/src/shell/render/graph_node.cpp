@@ -1,12 +1,59 @@
 #include "shell/render/graph_node.h"
 
+#include "render/backend/curve_backend.h"
 #include "render/backend/render_backend.h"
 #include "render/core/texture_manager.h"
 #include "shell/render/programs/graph_program.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
+
+namespace {
+
+  // Convert each Hermite interval in graph_program.cpp to its exact cubic
+  // Bezier equivalent. Keep one lead interval beyond the viewport: scroll
+  // changes the translation, not the cached curve or its data.
+  void drawSeries(CurveBackend& backend, const CustomDrawContext& context, const GraphStyle& style,
+                  const std::vector<std::uint8_t>& samples, std::size_t channel, float count, float scroll, Color color) {
+    if (count < 4 || color.a <= 0 || samples.size() / 4 < 4) return;
+    const int n = std::min(static_cast<int>(count), static_cast<int>(samples.size() / 4));
+    const float h = context.height;
+    const float linePad = (style.lineWidth * 0.5F + style.aaSize * 2 + 1) / std::max(1.0F, h);
+    const float pad = std::clamp(linePad + 0.04F, 0.06F, 0.18F) * h;
+    const auto y = [&](int i) {
+      const auto idx = std::min(static_cast<std::size_t>(i), samples.size() / 4 - 1);
+      return h - pad - colorByte(samples[4 * idx + channel]) * (h - 2 * pad);
+    };
+    const float step = context.width / static_cast<float>(n - 3);
+    // Keep even a sparse series within a path tile at fractional scales.
+    const int parts = std::clamp(static_cast<int>(std::ceil(step * context.pixelScaleX / 768.0F)), 1, 64);
+    const float dt = 1.0F / static_cast<float>(parts);
+    std::vector<CubicSegment> segments;
+    segments.reserve(static_cast<std::size_t>(n - 2) * static_cast<std::size_t>(parts));
+    for (int i = 2; i < n; ++i) {
+      const float from = y(i), to = y(i + 1);
+      const float m1 = (to - y(i - 1)) * 0.25F, m2 = (y(i + 2) - from) * 0.25F;
+      const float a = 2 * (from - to) + m1 + m2, b = 3 * (to - from) - 2 * m1 - m2;
+      const auto value = [&](float t) { return ((a * t + b) * t + m1) * t + from; };
+      const auto slope = [&](float t) { return (3 * a * t + 2 * b) * t + m1; };
+      for (int part = 0; part < parts; ++part) {
+        const float t = static_cast<float>(part) * dt, u = t + dt;
+        const float x = (static_cast<float>(i - 2) + t) * step, dx = step * dt;
+        segments.push_back({x, value(t), x + dx / 3, value(t) + slope(t) * dt / 3,
+                            x + dx * 2 / 3, value(u) - slope(u) * dt / 3, x + dx, value(u)});
+      }
+    }
+    backend.drawCurve(context, {.segments = segments,
+                                .scrollX = step * std::clamp(scroll, 0.0F, 1.0F),
+                                .baseline = h - pad,
+                                .lineWidth = style.lineWidth + 2 * style.aaSize,
+                                .fillOpacity = style.graphFillOpacity,
+                                .color = color});
+  }
+
+} // namespace
 
 GraphNode::~GraphNode() {
   if (m_textureManager != nullptr) {
@@ -54,23 +101,11 @@ void GraphNode::setData(
 
 void GraphNode::draw(RenderBackend& backend, const CustomDrawContext& context) const {
   if (!backend.supportsCustomPrograms()) {
-    if (!m_texture.valid() || context.width <= 0.0F || context.height <= 0.0F) {
-      return;
-    }
-    backend.drawImage(
-        RenderImageDraw{
-            .texture = m_texture.id,
-            .surfaceWidth = context.surfaceWidth,
-            .surfaceHeight = context.surfaceHeight,
-            .width = context.width,
-            .height = context.height,
-            .opacity = context.opacity,
-            .fitMode = RenderImageFitMode::Stretch,
-            .textureWidth = static_cast<float>(m_texWidth),
-            .textureHeight = 1.0F,
-            .transform = context.transform,
-        }
-    );
+    auto* curves = dynamic_cast<CurveBackend*>(&backend);
+    if (!curves || context.width <= 0 || context.height <= 0) return;
+    drawSeries(*curves, context, m_style, m_pixels, 0, m_style.count1, m_style.scroll1, m_style.lineColor1);
+    drawSeries(*curves, context, m_style, m_pixels, 1, m_style.count2, m_style.scroll2, m_style.lineColor2);
+    drawSeries(*curves, context, m_style, m_pixels, 2, m_style.count3, m_style.scroll3, m_style.lineColor3);
     return;
   }
   if (m_texture.id == 0) {

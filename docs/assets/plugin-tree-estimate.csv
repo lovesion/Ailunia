@@ -1,0 +1,7 @@
+socket,phase,active_vms,roots,busy,nodes,nonempty,shapes,repeated_nodes,props,key_bytes,value_bytes,props_hi,replaceable_hi,tree_hi,source_bytes,source_heap_hi,tr_items,tr_hi
+nohint,fresh,23,5,0,14,14,14,0,31,145,260,6144,4808,7616,193859,194400,1382,244552
+nohint,used,32,14,0,518,517,144,373,2245,14131,20866,362448,256824,412448,355237,355984,1932,336656
+nohint,stopped,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+session,fresh,23,6,0,16,16,16,0,34,157,283,6848,5392,8544,193859,194400,1382,244552
+session,used,32,15,0,554,551,155,396,2371,14940,22094,384192,272264,437568,355237,355984,1932,336656
+session,stopped,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0

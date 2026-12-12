@@ -174,13 +174,36 @@ void HotCorners::buildCorner(Corner& corner, int position, wl_output* output) {
       // -1: ignore other surfaces' exclusive zones so the corner anchors to the
       // absolute screen edge instead of being pushed inward by the bar's zone.
       .exclusiveZone = -1,
+      .defaultWidth = static_cast<std::uint32_t>(size),
+      .defaultHeight = static_cast<std::uint32_t>(size),
   };
 
   corner.surface = std::make_unique<LayerSurface>(*m_wayland, surfaceConfig);
-  corner.surface->initialize(output);
-
+  corner.surface->setClosedCallback([this, &corner] {
+    disarmCorner(corner);
+    corner.buffer.reset();
+  });
+  corner.surface->setConfigureCallback([&corner, anchor](std::uint32_t width, std::uint32_t height) {
+    if (!corner.surface->isRunning()) {
+      return;
+    }
+    // A larger configure must not expand the hit area or move it off the output edge.
+    constexpr auto edge = static_cast<std::uint32_t>(kTriggerZoneSize);
+    const int x = (anchor & LayerShellAnchor::Right) && width > edge ? static_cast<int>(width - edge) : 0;
+    const int y = (anchor & LayerShellAnchor::Bottom) && height > edge ? static_cast<int>(height - edge) : 0;
+    corner.sceneRoot->setPosition(static_cast<float>(x), static_cast<float>(y));
+    corner.surface->setInputRegion({{x, y, kTriggerZoneSize, kTriggerZoneSize}});
+    corner.surface->requestLayout();
+  });
+  corner.surface->setPrepareFrameCallback([this, &corner](bool, bool) {
+    auto& surface = *corner.surface;
+    if (surface.isRunning() && surface.renderContext() == nullptr
+        && !corner.buffer.present(surface, m_wayland->shm())) {
+      surface.setRenderContext(m_renderContext);
+      surface.setSceneRoot(corner.sceneRoot.get());
+    }
+  });
   auto inputArea = ui::inputArea({});
-  inputArea->setPosition(0, 0);
   inputArea->setSize(static_cast<float>(size), static_cast<float>(size));
   inputArea->setOnEnter([this, &corner, position, output](const InputArea::PointerData&) {
     armCorner(corner, position, output);
@@ -189,10 +212,9 @@ void HotCorners::buildCorner(Corner& corner, int position, wl_output* output) {
 
   corner.sceneRoot = std::move(inputArea);
   corner.inputDispatcher.setSceneRoot(corner.sceneRoot.get());
-
-  corner.surface->setRenderContext(m_renderContext);
-  corner.surface->setSceneRoot(corner.sceneRoot.get());
-  corner.surface->requestRedraw();
+  if (!corner.surface->initialize(output)) {
+    corner.surface.reset();
+  }
 }
 
 bool HotCorners::onPointerEvent(const PointerEvent& event) {
@@ -203,7 +225,7 @@ bool HotCorners::onPointerEvent(const PointerEvent& event) {
   for (const auto& instance : m_instances) {
     Corner* corners[] = {&instance->topLeft, &instance->topRight, &instance->bottomLeft, &instance->bottomRight};
     for (auto* corner : corners) {
-      if (corner->surface && event.surface == corner->surface->wlSurface()) {
+      if (corner->surface && corner->surface->isRunning() && event.surface == corner->surface->wlSurface()) {
         switch (event.type) {
         case PointerEvent::Type::Enter:
           corner->inputDispatcher.pointerEnter(

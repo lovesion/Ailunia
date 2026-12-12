@@ -16,6 +16,7 @@ const identity = [6]f32{ 1, 0, 0, 1, 0, 0 };
 pub const Kind = enum(u8) { box, shadow, mask, picture, erase };
 const flag_gradient: u8 = 1;
 const flag_colored: u8 = 2;
+const flag_repeat: u8 = 4;
 
 pub const Instance = extern struct {
     rect: [4]f32, radii: [4]f16 = @splat(0), fill: u32 = 0, edge_color: u32 = 0,
@@ -945,6 +946,7 @@ pub const Scene = struct {
     fn picture(s: *Scene, p: @FieldType(zui.Item, "picture")) !void {
         const found = s.textures.picture(p.key, s.index) orelse return;
         if (!found.ready) return;
+        if ((p.tile_count != null) != s.textures.repeats(found.texture)) return;
         const size = [2]f32{ @floatFromInt(found.width), @floatFromInt(found.height) };
         var rect = p.rect;
         var crop: Rect = .{ .w = size[0], .h = size[1] };
@@ -963,9 +965,15 @@ pub const Scene = struct {
             },
         }
         const slot = try s.put(if (p.erase) .erase else .picture, rect, p.alpha);
+        if (p.scrim) |g| try s.paint(slot, .{ .gradient = g });
         slot.radii = toHalf(p.radii);
         slot.texture = found.texture;
         slot.layer = found.layer;
+        if (p.tile_count) |n| {
+            slot.flags |= flag_repeat;
+            slot.source = @bitCast([2]f32{ n[0], if (p.flip_y) -n[1] else n[1] });
+            return;
+        }
         const tex_w: f32 = @floatFromInt(found.side);
         const tex_h: f32 = @floatFromInt(if (found.tex_h != 0) found.tex_h else found.side);
         slot.source = cornersRect(crop, tex_w, tex_h);

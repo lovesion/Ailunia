@@ -70,6 +70,8 @@ namespace scripting {
   }
 
   void PluginServiceHost::subscribeAndArm(Service& service) {
+    service.updateIntervalMs = Service::kDefaultUpdateIntervalMs;
+    service.verifyModulesAfterSwap = false;
     Service* svc = &service;
     std::weak_ptr<bool> alive = service.alive;
     service.subscription = service.runtime->subscribe([this, svc, alive](const ScriptResult& result) {
@@ -78,10 +80,22 @@ namespace scripting {
         return;
       }
       if (result.modulePathsKnown) {
-        svc->scriptWatcher.setModulePaths(result.modulePaths);
+        if (result.callbackName == "load") {
+          svc->loadFailed = !result.ok;
+        }
+        svc->scriptWatcher.setModulePaths(result.modulePaths, svc->loadFailed);
+        // A lazy require may have read the old directory before the swap
+        // but only reported its dependency afterwards. Earlier results may
+        // already be queued, so verify on dependency changes until reload.
+        if (svc->verifyModulesAfterSwap && !svc->loadFailed && !svc->runtime->modulesMatch()) {
+          svc->verifyModulesAfterSwap = false;
+          reloadService(*svc);
+          return;
+        }
       }
-      if (result.patch.updateIntervalMs.has_value()) {
-        const int next = std::max(16, *result.patch.updateIntervalMs);
+      // A getSetting change can reload the VM without going through reloadService().
+      if (result.patch.updateIntervalMs.has_value() || result.callbackName == "load") {
+        const int next = std::max(16, result.patch.updateIntervalMs.value_or(Service::kDefaultUpdateIntervalMs));
         if (next != svc->updateIntervalMs) {
           svc->updateIntervalMs = next;
           armTimer(*svc);
@@ -92,9 +106,10 @@ namespace scripting {
   }
 
   std::unique_ptr<PluginServiceHost::Service> PluginServiceHost::makeService(
-      const std::string& entryId, const std::filesystem::path& source, const std::filesystem::path& pluginDir,
-      ScriptSettings seeded
+      const ResolvedPluginEntry& entry, ScriptSettings seeded
   ) {
+    const std::string entryId = entry.fullId();
+    const auto& source = entry.sourcePath;
     std::string code = readFile(source);
     if (code.empty()) {
       kLog.warn("service '{}': empty or unreadable source {}", entryId, source.string());
@@ -103,7 +118,8 @@ namespace scripting {
     auto service = std::make_unique<Service>();
     service->entryId = entryId;
     service->sourcePath = source;
-    service->pluginDir = pluginDir;
+    service->pluginDir = entry.pluginDir;
+    service->directoryId = entry.directoryId;
     service->lastSeededSettings = std::move(seeded);
     service->runtime = std::make_shared<ScriptRuntime>(
         entryId, service->lastSeededSettings, m_scriptApi, service->pluginDir, m_httpClient, m_clipboard
@@ -135,8 +151,7 @@ namespace scripting {
     PluginRegistry::instance().ensureScanned();
     for (const auto& entry : PluginRegistry::instance().entriesOfKind(PluginEntryKind::Service)) {
       auto seeded = seedFor(entry.fullId(), pluginSettings);
-      if (auto service =
-              makeService(entry.fullId(), entry.sourcePath, entry.pluginDir, seeded.value_or(ScriptSettings{}))) {
+      if (auto service = makeService(entry, seeded.value_or(ScriptSettings{}))) {
         kLog.info("started service '{}'", entry.fullId());
         m_services.push_back(std::move(service));
       }
@@ -173,7 +188,7 @@ namespace scripting {
       }
       const auto existing = std::ranges::find_if(m_services, [&](const auto& s) { return s->entryId == id; });
       if (existing == m_services.end()) {
-        if (auto service = makeService(id, entry.sourcePath, entry.pluginDir, *seeded)) {
+        if (auto service = makeService(entry, *seeded)) {
           kLog.info("started service '{}'", id);
           m_services.push_back(std::move(service));
         }
@@ -181,7 +196,18 @@ namespace scripting {
       }
 
       Service& service = **existing;
-      const bool sourceChanged = service.sourcePath != entry.sourcePath || service.pluginDir != entry.pluginDir;
+      const bool pathChanged = service.sourcePath != entry.sourcePath || service.pluginDir != entry.pluginDir;
+      const bool replaced = !pathChanged && service.directoryId != entry.directoryId;
+      std::string code;
+      if (replaced) {
+        // Reattach even unchanged siblings. The old watch follows the old
+        // directory through a rename and can never report writes here.
+        service.directoryId = entry.directoryId;
+        setupScriptWatch(service);
+        service.verifyModulesAfterSwap = true;
+        code = readFile(entry.sourcePath);
+      }
+      const bool sourceChanged = pathChanged || (replaced && !service.runtime->sourcesMatch(code));
       const bool settingsChanged = !settingsEqual(*seeded, service.lastSeededSettings);
       if (!sourceChanged && !settingsChanged) {
         continue;
@@ -194,15 +220,19 @@ namespace scripting {
         kLog.info("reconfigured service '{}' in place after settings change", id);
         continue;
       }
-      std::string code = readFile(entry.sourcePath);
+      if (!replaced) {
+        code = readFile(entry.sourcePath);
+      }
       if (code.empty()) {
         kLog.warn("service '{}': empty or unreadable source on refresh {}", id, entry.sourcePath.string());
         continue;
       }
-      if (sourceChanged) {
+      if (pathChanged) {
         teardownScriptWatch(service);
+        service.scriptWatcher.setModulePaths({});
         service.sourcePath = entry.sourcePath;
         service.pluginDir = entry.pluginDir;
+        service.directoryId = entry.directoryId;
       }
       service.updateTimer.stop();
       if (service.subscription != 0) {
@@ -216,7 +246,7 @@ namespace scripting {
       );
       subscribeAndArm(service);
       service.runtime->start(service.sourcePath.string(), std::move(code), {});
-      if (sourceChanged) {
+      if (pathChanged) {
         setupScriptWatch(service);
       }
       kLog.info("restarted service '{}' after {} change", id, sourceChanged ? "source" : "settings");
@@ -286,7 +316,8 @@ namespace scripting {
     }
 
     service.updateTimer.stop();
-    service.updateIntervalMs = 1000;
+    service.updateIntervalMs = Service::kDefaultUpdateIntervalMs;
+    service.verifyModulesAfterSwap = false;
     service.runtime->reload(service.sourcePath.string(), std::move(code), {});
     armTimer(service);
     kLog.info("hot reload: reloaded service '{}'", service.entryId);

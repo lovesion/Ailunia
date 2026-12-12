@@ -24,6 +24,7 @@ public:
   int pollTimeoutMs() const;
   void dispatchPoll();
   void refreshNow();
+  void onWaylandStateChanged();
 
 private:
   LockKeysState readCurrentState();

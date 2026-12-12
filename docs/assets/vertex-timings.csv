@@ -1,0 +1,9 @@
+variant,trial,iteration,event,visible_ms,mean_delta
+vulkan,a1,1,open,356.102,77.0899
+vulkan,a1,1,close,168.077,0.0038
+vertex,b1,1,open,127.254,52.8222
+vertex,b1,1,close,165.491,0.0018
+vertex,b2,1,open,128.127,58.0914
+vertex,b2,1,close,173.061,0.0
+vulkan,a2,1,open,144.07,53.2434
+vulkan,a2,1,close,167.05,0.0

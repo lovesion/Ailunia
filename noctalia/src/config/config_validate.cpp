@@ -35,6 +35,17 @@
 #include <vector>
 
 namespace noctalia::config {
+
+  scripting::PluginRegistry& ValidationPlugins::forConfig(PluginsConfig plugins) {
+    // The order of sources matters: a later root can shadow an earlier plugin.
+    if (!m_config || *m_config != plugins) {
+      m_config.reset();
+      scripting::applyPluginSourcesToRegistry(m_registry, plugins);
+      m_config = std::move(plugins);
+    }
+    return m_registry;
+  }
+
   namespace {
 
     std::string formatBound(double value) {
@@ -822,16 +833,17 @@ namespace noctalia::config {
       }
     }
 
-    void appendMergedConfigDiagnostics(const toml::table& merged, schema::Diagnostics& diag) {
+    void appendMergedConfigDiagnostics(
+        const toml::table& merged, schema::Diagnostics& diag, ValidationPlugins* plugins = nullptr
+    ) {
       for (const schema::SectionSpec& spec : schema::sections()) {
         checkSection(merged, spec, diag);
       }
       validateCalendarSyntax(merged, diag);
       validateLauncherProviders(merged, diag);
 
-      // Resolve the candidate's plugin catalog without mutating the live registry.
-      scripting::PluginRegistry pluginRegistry;
-      scripting::applyPluginSourcesToRegistry(pluginRegistry, schema::readPluginsSection(merged));
+      ValidationPlugins local;
+      auto& pluginRegistry = (plugins ? *plugins : local).forConfig(schema::readPluginsSection(merged));
 
       validateLocation(merged, diag);
       validateBars(merged, diag);
@@ -900,9 +912,11 @@ namespace noctalia::config {
     return diag;
   }
 
-  schema::Diagnostics validateMergedConfig(const toml::table& merged, const ConfigOriginIndex& origins) {
+  schema::Diagnostics validateMergedConfig(
+      const toml::table& merged, const ConfigOriginIndex& origins, ValidationPlugins* plugins
+  ) {
     schema::Diagnostics diag;
-    appendMergedConfigDiagnostics(merged, diag);
+    appendMergedConfigDiagnostics(merged, diag, plugins);
     origins.annotate(diag);
     return diag;
   }

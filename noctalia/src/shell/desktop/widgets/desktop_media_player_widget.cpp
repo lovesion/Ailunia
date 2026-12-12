@@ -146,6 +146,14 @@ void DesktopMediaPlayerWidget::create() {
       .configure = [this](Image& image) {
         image.setHitTestVisible(false);
         image.setZIndex(0);
+        image.setPaletteScrim([] {
+          const Color surface = withAlpha(colorForRole(ColorRole::Surface), 0.62F);
+          return ImageScrim{
+              .direction = GradientDirection::Horizontal,
+              .stops = {{{0.0F, surface}, {0.33F, surface}, {0.67F, surface}, {1.0F, surface}}},
+              .enabled = true,
+          };
+        });
         // layoutDecorations shows the blurred backdrop once it has a texture.
         image.setAsyncReadyCallback([this] { requestLayout(); });
       },
@@ -319,7 +327,6 @@ void DesktopMediaPlayerWidget::layoutDecorations() {
   const float cardWidth = card->width();
   const float cardHeight = card->height();
   if (m_backgroundArtwork != nullptr) {
-    const Color surface = withAlpha(colorForRole(ColorRole::Surface), 0.62F);
     m_backgroundArtwork->setPosition(0.0F, 0.0F);
     m_backgroundArtwork->setSize(cardWidth, cardHeight);
     if (backgroundRadius() > 0.0F) {
@@ -327,13 +334,6 @@ void DesktopMediaPlayerWidget::layoutDecorations() {
     } else {
       m_backgroundArtwork->setStyleRadius(Style::radiusMd, contentScale());
     }
-    m_backgroundArtwork->setScrim(
-        ImageScrim{
-            .direction = GradientDirection::Horizontal,
-            .stops = {{{0.0F, surface}, {0.33F, surface}, {0.67F, surface}, {1.0F, surface}}},
-            .enabled = true,
-        }
-    );
     m_backgroundArtwork->setVisible(m_albumArtBackground && m_backgroundArtwork->hasImage());
   }
 

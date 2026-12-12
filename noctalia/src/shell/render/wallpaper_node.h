@@ -27,28 +27,18 @@ public:
       TextureId texture2, const Color& sourceColor2, float imageWidth1, float imageHeight1, float imageWidth2,
       float imageHeight2
   ) {
-    if (m_texture1 == texture1
-        && m_texture2 == texture2
-        && m_imageWidth1 == imageWidth1
-        && m_imageHeight1 == imageHeight1
-        && m_imageWidth2 == imageWidth2
-        && m_imageHeight2 == imageHeight2
-        && m_sourceKind1 == sourceKind1
-        && m_sourceKind2 == sourceKind2
-        && m_sourceColor1 == sourceColor1
-        && m_sourceColor2 == sourceColor2) {
+    setSources(
+        {sourceKind1, texture1, sourceColor1, imageWidth1, imageHeight1},
+        {sourceKind2, texture2, sourceColor2, imageWidth2, imageHeight2}
+    );
+  }
+
+  void setSources(const WallpaperLayer& from, const WallpaperLayer& to) {
+    if (m_from == from && m_to == to) {
       return;
     }
-    m_sourceKind1 = sourceKind1;
-    m_sourceKind2 = sourceKind2;
-    m_texture1 = texture1;
-    m_texture2 = texture2;
-    m_sourceColor1 = sourceColor1;
-    m_sourceColor2 = sourceColor2;
-    m_imageWidth1 = imageWidth1;
-    m_imageHeight1 = imageHeight1;
-    m_imageWidth2 = imageWidth2;
-    m_imageHeight2 = imageHeight2;
+    m_from = from;
+    m_to = to;
     markPaintDirty();
   }
 
@@ -99,16 +89,8 @@ public:
   void draw(RenderBackend& backend, const CustomDrawContext& context) const override;
 
 private:
-  WallpaperSourceKind m_sourceKind1 = WallpaperSourceKind::Image;
-  WallpaperSourceKind m_sourceKind2 = WallpaperSourceKind::Image;
-  TextureId m_texture1;
-  TextureId m_texture2;
-  Color m_sourceColor1 = rgba(0.0F, 0.0F, 0.0F, 1.0F);
-  Color m_sourceColor2 = rgba(0.0F, 0.0F, 0.0F, 1.0F);
-  float m_imageWidth1 = 0.0F;
-  float m_imageHeight1 = 0.0F;
-  float m_imageWidth2 = 0.0F;
-  float m_imageHeight2 = 0.0F;
+  WallpaperLayer m_from;
+  WallpaperLayer m_to;
   float m_progress = 0.0F;
   WallpaperTransition m_transition = WallpaperTransition::Fade;
   WallpaperFillMode m_fillMode = WallpaperFillMode::Crop;

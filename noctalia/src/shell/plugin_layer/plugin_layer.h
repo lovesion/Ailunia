@@ -111,7 +111,7 @@ private:
   bool m_hasOnIpcKnown = false;
 
   ui::UiTreeReconciler m_reconciler;
-  std::optional<ui::UiTreeNode> m_tree;
+  ui::UiTree m_tree;
   bool m_treeDirty = false;
   float m_contentWidth = 0.0F;
   float m_contentHeight = 0.0F;

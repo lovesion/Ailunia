@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/demand_queue.h"
+
 #include "config/config_types.h"
 #include "config/toml.h" // IWYU pragma: keep
 #include "theme/palette.h"
@@ -17,7 +19,6 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 class ConfigService;
@@ -110,7 +111,7 @@ namespace noctalia::theme {
         std::string_view label
     ) const;
     void applyRequest(const ApplyRequest& request) const;
-    void workerLoop();
+    void applyPending() const;
     bool requestSuperseded(std::uint64_t generation) const;
     void recordHookWarning(std::uint64_t generation, std::string warning) const;
 
@@ -121,7 +122,7 @@ namespace noctalia::theme {
     mutable std::optional<ApplyRequest> m_lastAppliedRequest;
     mutable AppliedTemplateIds m_builtinIds{.stateKey = "applied_builtin_ids"};
     mutable AppliedTemplateIds m_communityIds{.stateKey = "applied_community_ids"};
-    mutable std::thread m_worker;
+    mutable DemandQueue m_worker{"ail-template", 1};
     mutable std::uint64_t m_nextGeneration = 0;
     mutable bool m_shutdown = false;
     mutable bool m_inFlight = false;

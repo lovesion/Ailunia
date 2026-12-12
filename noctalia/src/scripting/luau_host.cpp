@@ -49,6 +49,7 @@
 #include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <sodium/crypto_hash_sha256.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -4150,14 +4151,29 @@ bool LuauHost::callGlobalInternal(const char* name, int args, std::chrono::milli
   return callWithBudget(name, args, 0, budget);
 }
 
-std::vector<std::filesystem::path> LuauHost::loadedModulePaths() const {
-  std::vector<std::filesystem::path> paths;
-  paths.reserve(m_modulePaths.size());
-  for (const auto& path : m_modulePaths) {
-    paths.emplace_back(path);
+static auto moduleDigest(std::string_view bytes) {
+  std::array<unsigned char, crypto_hash_sha256_BYTES> digest;
+  crypto_hash_sha256(digest.data(), reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
+  return digest;
+}
+
+bool LuauHost::LoadedModule::matchesDisk() const {
+  std::ifstream file(path, std::ios::binary);
+  if (!file) {
+    return false;
   }
-  std::ranges::sort(paths);
-  return paths;
+  std::ostringstream source;
+  source << file.rdbuf();
+  return source && moduleDigest(source.view()) == digest;
+}
+
+std::vector<LuauHost::LoadedModule> LuauHost::loadedModules() const {
+  std::vector<LoadedModule> modules;
+  modules.reserve(m_moduleCache.size());
+  for (const auto& [path, entry] : m_moduleCache) {
+    modules.push_back({path, entry.digest});
+  }
+  return modules;
 }
 
 std::filesystem::path LuauHost::requireBaseDir(lua_State* L) const {
@@ -4233,7 +4249,7 @@ bool LuauHost::pushRequiredModule(lua_State* L, std::string_view request, std::s
   const std::string moduleKey = modulePath.string();
 
   if (const auto cached = m_moduleCache.find(moduleKey); cached != m_moduleCache.end()) {
-    lua_getref(L, cached->second);
+    lua_getref(L, cached->second.reference);
     return true;
   }
   if (const auto cycle = std::ranges::find(m_moduleStack, moduleKey); cycle != m_moduleStack.end()) {
@@ -4370,8 +4386,7 @@ bool LuauHost::pushRequiredModule(lua_State* L, std::string_view request, std::s
 
   // Recorded only once the module is fully loaded, so a failed require never enters
   // the cache or the watch set.
-  m_moduleCache.emplace(moduleKey, lua_ref(L, -1));
-  m_modulePaths.insert(moduleKey);
+  m_moduleCache.emplace(moduleKey, CachedModule{lua_ref(L, -1), moduleDigest(source)});
   return true;
 }
 
@@ -4397,6 +4412,37 @@ bool LuauHost::loadString(std::string_view chunkName, std::string_view source) {
 }
 
 bool LuauHost::run() { return callWithBudget("chunk", 0, 0, std::chrono::milliseconds(100)); }
+
+void LuauHost::collectAfterLoad() {
+  // Entry chunks and the first update can leave temporary tables in a VM
+  // that won't run again for hours. Respect an explicitly paused collector.
+  if (lua_gc(m_thread, LUA_GCISRUNNING, 0)) {
+    lua_gc(m_thread, LUA_GCCOLLECT, 0);
+  }
+  m_bytesAfterCollection = lua_totalbytes(m_thread, -1);
+}
+
+void LuauHost::collectWhenIdle() {
+  // A closed panel may still rebuild its UI in response to state changes.
+  // Count VM bytes, not the whole pages reserved by its allocator. A natural
+  // GC cycle can already have lowered the live set since the last check.
+  constexpr std::size_t kMinGrowth = 64 * 1024;
+  constexpr std::size_t kSmallHeap = 2 * 1024 * 1024;
+  const auto bytes = lua_totalbytes(m_thread, -1);
+  m_bytesAfterCollection = std::min(m_bytesAfterCollection, bytes);
+  if (bytes > kSmallHeap || bytes - m_bytesAfterCollection < std::max(kMinGrowth, m_bytesAfterCollection / 4)) {
+    return;
+  }
+
+  // Keep frequent publishers and large VMs on their usual incremental GC.
+  const auto now = std::chrono::steady_clock::now();
+  if (now < m_nextIdleCollection || !lua_gc(m_thread, LUA_GCISRUNNING, 0)) {
+    return;
+  }
+  lua_gc(m_thread, LUA_GCCOLLECT, 0);
+  m_bytesAfterCollection = lua_totalbytes(m_thread, -1);
+  m_nextIdleCollection = now + std::chrono::seconds(2);
+}
 
 bool LuauHost::pushCallback(const char* name) {
   if (!std::string_view(name).starts_with(scripting::kUiHandlerPrefix)) {

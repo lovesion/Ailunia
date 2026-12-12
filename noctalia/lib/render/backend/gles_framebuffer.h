@@ -26,6 +26,7 @@ public:
   bool valid() const noexcept override { return m_id != 0 && m_color.id != 0; }
   GLuint id() const noexcept { return m_id; }
   TextureId colorTexture() const noexcept override { return m_color.id; }
+  bool colorTextureYInverted() const noexcept override { return true; }
   std::uint32_t width() const noexcept override { return m_width; }
   std::uint32_t height() const noexcept override { return m_height; }
   void abandon() noexcept override;

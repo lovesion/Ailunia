@@ -124,6 +124,11 @@ void Backdrop::onOutputChange() {
   syncInstances();
   for (auto& inst : m_instances) {
     refreshCoverage(*inst);
+    // Moving a different monitor changes this output's slice as well.
+    if (inst->surface && m_config->config().wallpaper.fillMode == WallpaperFillMode::Span) {
+      updateRendererState(*inst);
+      inst->surface->requestRedraw();
+    }
   }
 }
 
@@ -359,15 +364,13 @@ void Backdrop::updateRendererState(BackdropInstance& inst) {
   const Color surface = colorForRole(ColorRole::Surface);
   inst.surface->setTintColor(surface.r, surface.g, surface.b);
 
+  const auto mode = m_config->config().wallpaper.fillMode;
   const TextureHandle texture = inst.currentLease.texture();
-  if (texture.valid()) {
-    inst.surface->setWallpaperState(
-        texture.id, static_cast<float>(texture.width), static_cast<float>(texture.height),
-        m_config->config().wallpaper.fillMode
-    );
-  } else {
-    inst.surface->setWallpaperState({}, 0.0F, 0.0F, m_config->config().wallpaper.fillMode);
-  }
+  const auto size = wallpaperImageSize(texture, mode);
+  const auto span = mode == WallpaperFillMode::Span && m_wayland != nullptr
+      ? computeWallpaperSpanParams(m_wayland->outputs(), inst.outputName)
+      : WallpaperSpanParams{};
+  inst.surface->setWallpaperState(texture.id, size.x, size.y, mode, span);
 }
 
 void Backdrop::releaseInstanceTexture(BackdropInstance& inst) {

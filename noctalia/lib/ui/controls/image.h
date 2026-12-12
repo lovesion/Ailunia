@@ -50,6 +50,7 @@ struct ImageSourceOptions {
 class Image : public Node {
 public:
   using AsyncReadyCallback = std::function<void()>;
+  using PaletteScrim = ImageScrim (*)();
 
   Image();
   ~Image() override;
@@ -62,6 +63,8 @@ public:
   // Darkens the image's texels with a linear gradient inside the image draw, so a scrimmed image
   // keeps a single antialiased edge instead of needing a rounded rect stacked on top.
   void setScrim(const ImageScrim& scrim);
+  // Re-evaluate palette colors on theme transitions without a new layout or decode.
+  void setPaletteScrim(PaletteScrim provider);
   void setBorder(const ColorSpec& color, float width);
   void setBorder(const Color& color, float width);
   void setTint(const Color& tint);
@@ -162,6 +165,7 @@ private:
   float m_borderWidth = 0.0F;
   std::optional<ColorSpec> m_appIconColorizeTint;
   std::optional<ColorSpec> m_foregroundTint;
+  PaletteScrim m_paletteScrim = nullptr;
   AsyncReadyCallback m_asyncReadyCallback;
   Signal<>::ScopedConnection m_paletteConn;
 };

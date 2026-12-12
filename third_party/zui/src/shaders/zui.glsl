@@ -22,9 +22,11 @@ const uint none = 0xffffu;
 const uint kind_box = 0u;
 const uint kind_shadow = 1u;
 const uint kind_mask = 2u;
+const uint kind_picture = 3u;
 const uint kind_erase = 4u;
 const uint flag_gradient = 1u;
 const uint flag_colored = 2u;
+const uint flag_repeat = 4u;
 
 struct Instance {
     vec4 rect;
@@ -57,10 +59,15 @@ Instance instance(uint index) {
     vec2 edge = unpackHalf2x16(c.x);
     o.edge_width = edge.x;
     o.soft = edge.y;
-    o.source = vec4(unpackUnorm2x16(c.y), unpackUnorm2x16(c.z));
     o.layer = c.w & 0xffffu;
     o.kind = (c.w >> 16) & 0xffu;
     o.flags = c.w >> 24;
+    if ((o.flags & flag_repeat) != 0u) {
+        vec2 count = uintBitsToFloat(c.yz);
+        o.source = vec4(0.0, max(-count.y, 0.0), count.x, max(count.y, 0.0));
+    } else {
+        o.source = vec4(unpackUnorm2x16(c.y), unpackUnorm2x16(c.z));
+    }
     o.transform = d.x & 0xffffu;
     o.clip = d.x >> 16;
     o.opacity = unpackHalf2x16(d.y).x;

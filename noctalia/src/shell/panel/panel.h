@@ -103,12 +103,9 @@ public:
   // For attached panels: which bar edge to attach to when more than one bar exists on
   // the target output. Returned value must outlive the call (use a string literal).
   virtual std::string_view preferredAttachedBarPosition() const noexcept { return "top"; }
-  // For attached panels: when true (default), the panel's background opacity tracks the
-  // host bar's `backgroundOpacity` config and updates live. When false, the panel uses
-  // attachedBackgroundOpacityOverride() instead, useful for panels whose contents need
-  // a fixed alpha for legibility (e.g. wallpaper thumbnails).
+  // Attached popups normally blend into the host bar. Content panels can
+  // follow shell.panel.transparency_mode in both placements instead.
   virtual bool inheritsBarBackgroundOpacity() const noexcept { return true; }
-  virtual float attachedBackgroundOpacityOverride() const noexcept { return 1.0F; }
   // For floating/detached panels: when set, overrides the global shell.panel.transparency_mode
   // background opacity with a custom alpha.
   virtual std::optional<float> detachedBackgroundOpacityOverride() const noexcept { return std::nullopt; }

@@ -3,23 +3,38 @@
 #include "render/core/color.h"
 #include "render/core/texture_manager.h"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
-#include <mutex>
-
-// CPU backing for one draw. A packed picture needs expansion only on an atlas miss.
-struct ZuiPicture {
-  std::string key;
-  const std::uint8_t* pixels = nullptr;
+// A layer may replay this revision after the texture slot has been updated or reused.
+struct ZuiTextureData {
+  static constexpr int kLargestAtlasSide = 1024;
   int width = 0;
   int height = 0;
-  std::size_t packedBytes = 0;
-  [[nodiscard]] const std::uint8_t* rgba(std::vector<std::uint8_t>& scratch) const;
+  TextureDataFormat format = TextureDataFormat::Rgba;
+  std::vector<std::uint8_t> data;
+  bool packed = false;
+  std::string baseKey;
+};
+
+enum class ZuiTint { Multiply, LuminanceMask, AlphaMask };
+
+// No extra pixel buffer per tint. Materialize only on an atlas miss.
+struct ZuiPicture {
+  enum class Sampling { Atlas, Exact, Repeat };
+  std::string key;
+  std::shared_ptr<const ZuiTextureData> source;
+  Color tint = rgba(1, 1, 1, 1);
+  ZuiTint mode = ZuiTint::Multiply;
+  float saturation = 1;
+  Sampling sampling = Sampling::Atlas;
+  [[nodiscard]] const std::uint8_t* rgbaPixels(std::vector<std::uint8_t>& scratch) const;
 };
 
 // Texture manager for the zui backend. It never talks to OpenGL: pixels stay
@@ -58,34 +73,24 @@ public:
   void abandonGpuResources() noexcept override;
   void probeExtensions() override {}
 
-  // Returns a picture for `id`, optionally multiplied by `tint` (straight
-  // RGBA). Tinted variants are cached per texture revision.
-  [[nodiscard]] std::optional<ZuiPicture> picture(TextureId id, const Color& tint);
-  // Only the file decoder's worker packs large, fully opaque RGBA images.
-  static std::vector<std::uint8_t> packOpaque(std::span<const std::uint8_t> rgba);
-  [[nodiscard]] TextureHandle loadPackedOpaque(std::span<const std::uint8_t> packed, int width, int height);
+  [[nodiscard]] std::optional<ZuiPicture> picture(
+      TextureId id, Color tint, ZuiTint mode = ZuiTint::Multiply, float saturation = 1.0F
+  ) const;
+  // The file decoder prepares an optional, smaller replay copy for opaque wallpapers.
+  [[nodiscard]] static std::shared_ptr<const ZuiTextureData>
+  prepareOpaque(std::span<const std::uint8_t> rgba, int width, int height);
+  [[nodiscard]] TextureHandle loadOpaque(const ZuiTextureData& backup);
+  // Defer atlas work to the render thread and a live target, even when the last unload is followed by no upload.
+  bool takeReleases() noexcept { return m_released.exchange(false, std::memory_order_relaxed); }
 
 private:
-  struct Record {
-    int width = 0;
-    int height = 0;
-    TextureDataFormat format = TextureDataFormat::Rgba;
-    std::vector<std::uint8_t> data;
-    bool packed = false;
-    std::string baseKey;
-    std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> tinted;
-  };
-
+  using Record = ZuiTextureData;
   [[nodiscard]] TextureHandle addRecord(Record record);
-  [[nodiscard]] Record* recordFor(TextureId id);
-  [[nodiscard]] const Record* recordFor(TextureId id) const;
-  [[nodiscard]] std::uint32_t packTint(const Color& tint) const;
-  [[nodiscard]] std::vector<std::uint8_t> buildTinted(const Record& record, const Color& tint) const;
   static void rebuildBaseKey(Record& record);
-  static bool expand(Record& record);
 
-  std::vector<Record> m_records;
+  std::vector<std::shared_ptr<Record>> m_records;
   std::vector<std::uint32_t> m_free;
   std::uint64_t m_generation = 1;
+  std::atomic_bool m_released = false;
   mutable std::recursive_mutex m_mutex;
 };

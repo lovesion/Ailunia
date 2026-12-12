@@ -55,6 +55,18 @@ namespace scripting {
       scanDir(root);
     }
     m_scanned = true;
+    if (this == &instance()) {
+      logPublished();
+    }
+  }
+
+  void PluginRegistry::logPublished() const {
+    for (const auto& plugin : m_plugins) {
+      kLog.info(
+          "loaded plugin '{}' ({} entries) from {}", plugin->manifest.id, plugin->manifest.entries.size(),
+          plugin->dir.string()
+      );
+    }
   }
 
   void PluginRegistry::scanDir(const std::filesystem::path& dir) {
@@ -67,27 +79,34 @@ namespace scripting {
       if (ec) {
         break;
       }
-      if (!sub.is_directory()) {
+      if (!sub.is_directory(ec)) {
+        ec.clear();
         continue;
       }
       const std::filesystem::path manifestPath = sub.path() / "plugin.toml";
-      if (!std::filesystem::exists(manifestPath, ec)) {
+      const auto status = std::filesystem::status(manifestPath, ec);
+      if (!std::filesystem::is_regular_file(status)) {
+        if (std::filesystem::exists(status)) {
+          kLog.warn("ignoring plugin at {}: plugin.toml is not a regular file", sub.path().string());
+        }
+        ec.clear();
         continue;
       }
 
       std::string error;
-      auto manifest = parsePluginManifest(manifestPath, &error);
-      if (!manifest.has_value()) {
+      auto file = readPluginManifestFile(manifestPath, &error);
+      if (!file) {
         kLog.warn("ignoring plugin at {}: {}", sub.path().string(), error);
         continue;
       }
-      if (m_enabledFilter.has_value() && !m_enabledFilter->contains(manifest->id)) {
+      const auto& manifest = file->manifest;
+      if (m_enabledFilter.has_value() && !m_enabledFilter->contains(manifest.id)) {
         continue; // discovered but not enabled
       }
-      if (!supportsPluginApiVersion(manifest->pluginApiVersion)) {
+      if (!supportsPluginApiVersion(manifest.pluginApiVersion)) {
         kLog.warn(
-            "ignoring plugin '{}' at {}: targets plugin API {}; supported range is {}-{}", manifest->id,
-            sub.path().string(), manifest->pluginApiVersion, kOldestSupportedPluginApiVersion, kCurrentPluginApiVersion
+            "ignoring plugin '{}' at {}: targets plugin API {}; supported range is {}-{}", manifest.id,
+            sub.path().string(), manifest.pluginApiVersion, kOldestSupportedPluginApiVersion, kCurrentPluginApiVersion
         );
         continue;
       }
@@ -95,24 +114,22 @@ namespace scripting {
       // canonical id overrides an earlier one (e.g. a sideloaded source shadowing a
       // built-in). One plugin runs per id — no duplicate providers/services/IPC.
       const auto existing =
-          std::ranges::find_if(m_plugins, [&](const LoadedPlugin& p) { return p.manifest.id == manifest->id; });
+          std::ranges::find_if(m_plugins, [&](const auto& p) { return p->manifest.id == manifest.id; });
       if (existing != m_plugins.end()) {
         kLog.info(
-            "plugin '{}' at {} overrides earlier copy at {}", manifest->id, sub.path().string(), existing->dir.string()
+            "plugin '{}' at {} overrides earlier copy at {}", manifest.id, sub.path().string(),
+            (*existing)->dir.string()
         );
-        existing->manifest = std::move(*manifest);
-        existing->dir = sub.path();
+        *existing = std::move(file);
         continue;
       }
-      kLog.info("loaded plugin '{}' ({} entries) from {}", manifest->id, manifest->entries.size(), sub.path().string());
-      m_plugins.push_back(LoadedPlugin{.manifest = std::move(*manifest), .dir = sub.path()});
+      m_plugins.push_back(std::move(file));
     }
   }
 
-  const PluginRegistry::LoadedPlugin* PluginRegistry::findPlugin(std::string_view pluginId) const {
-    const auto it =
-        std::ranges::find_if(m_plugins, [pluginId](const LoadedPlugin& p) { return p.manifest.id == pluginId; });
-    return it != m_plugins.end() ? &*it : nullptr;
+  const PluginManifestFile* PluginRegistry::findPlugin(std::string_view pluginId) const {
+    const auto it = std::ranges::find_if(m_plugins, [pluginId](const auto& p) { return p->manifest.id == pluginId; });
+    return it != m_plugins.end() ? it->get() : nullptr;
   }
 
   std::optional<ResolvedPluginEntry> PluginRegistry::resolve(std::string_view fullEntryId) const {
@@ -123,7 +140,7 @@ namespace scripting {
     const std::string_view pluginId = fullEntryId.substr(0, colon);
     const std::string_view entryId = fullEntryId.substr(colon + 1);
 
-    const LoadedPlugin* plugin = findPlugin(pluginId);
+    const auto* plugin = findPlugin(pluginId);
     if (plugin == nullptr) {
       return std::nullopt;
     }
@@ -136,6 +153,7 @@ namespace scripting {
         .entry = entry,
         .sourcePath = plugin->dir / entry->entry,
         .pluginDir = plugin->dir,
+        .directoryId = plugin->directoryId,
     };
   }
 
@@ -143,15 +161,16 @@ namespace scripting {
 
   std::vector<ResolvedPluginEntry> PluginRegistry::entriesOfKind(PluginEntryKind kind) const {
     std::vector<ResolvedPluginEntry> out;
-    for (const LoadedPlugin& plugin : m_plugins) {
-      for (const PluginEntry& entry : plugin.manifest.entries) {
+    for (const auto& plugin : m_plugins) {
+      for (const PluginEntry& entry : plugin->manifest.entries) {
         if (entry.kind == kind) {
           out.push_back(
               ResolvedPluginEntry{
-                  .manifest = &plugin.manifest,
+                  .manifest = &plugin->manifest,
                   .entry = &entry,
-                  .sourcePath = plugin.dir / entry.entry,
-                  .pluginDir = plugin.dir,
+                  .sourcePath = plugin->dir / entry.entry,
+                  .pluginDir = plugin->dir,
+                  .directoryId = plugin->directoryId,
               }
           );
         }
@@ -161,12 +180,12 @@ namespace scripting {
   }
 
   const PluginManifest* PluginRegistry::findManifest(std::string_view pluginId) const {
-    const LoadedPlugin* plugin = findPlugin(pluginId);
+    const auto* plugin = findPlugin(pluginId);
     return plugin != nullptr ? &plugin->manifest : nullptr;
   }
 
   std::optional<std::filesystem::path> PluginRegistry::findPluginDir(std::string_view pluginId) const {
-    const LoadedPlugin* plugin = findPlugin(pluginId);
+    const auto* plugin = findPlugin(pluginId);
     if (plugin == nullptr) {
       return std::nullopt;
     }

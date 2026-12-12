@@ -474,6 +474,7 @@
         "use-thresholds": "Use charge thresholds"
       },
       "design-capacity": "Of design capacity",
+      "empty": "No power information available",
       "health": "Battery Health",
       "performance-inhibited": "Performance unavailable",
       "peripherals": "Connected Devices",

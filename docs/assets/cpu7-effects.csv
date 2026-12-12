@@ -1,0 +1,13 @@
+scene,area,left,top,right,bottom,changed_pct_gt8,mean_pct,max_channel
+glass,below-bar,0,80,2560,1600,0.003212,0.059364,37
+glass,body,912,110,1648,704,0.024475,0.241243,37
+frosted,below-bar,0,80,2560,1600,0.003238,0.059004,35
+frosted,body,912,110,1648,704,0.024704,0.238603,35
+solid,below-bar,0,80,2560,1600,0.003803,0.032695,35
+solid,body,912,110,1648,704,0.02905,0.010523,35
+capture,full,0,0,2560,1600,0.005103,0.137501,226
+capture,left,0,0,300,1600,0.0,0.112679,4
+dual-opened,output-1,0,80,1280,720,0.040894,0.05079,213
+dual-reopened,output-1,0,80,1280,720,0.599365,0.15395,204
+dual-opened,output-2,0,80,1600,900,0.0,0.066122,1
+dual-reopened,output-2,0,80,1600,900,0.0,0.066122,1

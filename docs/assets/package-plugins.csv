@@ -1,0 +1,7 @@
+case,recorder,golden_exit,golden_crop,golden_changed_pct,golden_mean_pct,parity_exit,parity_crop,parity_changed_pct,parity_mean_pct
+plugin-panel,,0,560x400,0.50,0.014,0,560x400,0.06,0.012
+plugin-layer,,0,432x108,0.00,0.002,0,432x108,0.19,0.033
+plugin-desktop-widget,,0,402x204,0.00,0.020,0,402x204,0.94,0.119
+plugin-wallpaper-mask,,0,560x420,0.00,0.006,0,560x420,0.12,0.015
+screen-recorder-overlay,official-1.6.1,1,,,,1,,,
+screen-recorder-overlay,local-patch,0,760x540,0.00,0.002,0,760x540,1.99,0.222

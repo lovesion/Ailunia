@@ -19,8 +19,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <fstream>
-#include <iterator>
 #include <optional>
 #include <ranges>
 #include <system_error>
@@ -52,35 +50,6 @@ namespace scripting {
         roots.push_back(std::move(localRoot));
       }
       return roots;
-    }
-
-    // Contents of the active, winning plugin manifests, keyed by plugin id.
-    auto manifestSnapshot(const PluginsConfig& plugins) {
-      std::map<std::string, std::pair<std::filesystem::path, std::string>> snapshot;
-      for (const auto& root : pluginSourceRoots(plugins)) {
-        std::error_code ec;
-        for (const auto& sub : std::filesystem::directory_iterator(root, ec)) {
-          if (!sub.is_directory(ec)) {
-            continue;
-          }
-          const auto path = sub.path() / "plugin.toml";
-          if (!std::filesystem::is_regular_file(path, ec)) {
-            continue;
-          }
-          std::ifstream file(path, std::ios::binary);
-          if (!file) {
-            continue;
-          }
-          std::string contents{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-          const auto manifest = parsePluginManifest(path, nullptr);
-          if (manifest.has_value()
-              && std::ranges::contains(plugins.enabled, manifest->id)
-              && supportsPluginApiVersion(manifest->pluginApiVersion)) {
-            snapshot[manifest->id] = {path, std::move(contents)};
-          }
-        }
-      }
-      return snapshot;
     }
 
     void removeManagedGitSourceStorage(const PluginSourceConfig& source) {
@@ -236,7 +205,7 @@ namespace scripting {
 
       const auto stagedDir = tmpRoot / *subdir;
       std::string manifestError;
-      auto manifest = parsePluginManifest(stagedDir / "plugin.toml", &manifestError);
+      auto manifest = parseStagedPluginManifest(stagedDir / "plugin.toml", &manifestError);
       if (!manifest.has_value()) {
         cleanupTmp();
         return materializeFailure(manifestError);
@@ -465,14 +434,18 @@ namespace scripting {
       if (!materializeEnabledFromRepo(source, repoRoot, enabled)) {
         return; // nothing exported; the startup registry scan already reflects disk state
       }
-      DeferredCall::callLater([this] {
-        m_lastManifests = manifestSnapshot(m_config.config().plugins);
-        PluginRegistry::instance().scan(); // pick up the freshly exported plugins
-        if (m_onChanged) {
-          m_onChanged(); // rebuild bar + reconcile services
-        }
-      });
+      DeferredCall::callLater([this] { refreshAfterExport(); });
     }).detach();
+  }
+
+  void PluginManager::refreshAfterExport() const {
+    // A source update can replace scripts even if the manifests are byte-identical.
+    auto& registry = PluginRegistry::instance();
+    registry.scan();
+    m_lastManifests = registry.m_plugins;
+    if (m_onChanged) {
+      m_onChanged();
+    }
   }
 
   void PluginManager::refresh() {
@@ -483,15 +456,22 @@ namespace scripting {
     if (!m_applied) {
       ensureEnabledMaterialized(pc);
     }
-    auto manifests = manifestSnapshot(pc);
-    if (configUnchanged && manifests == m_lastManifests) {
+    PluginRegistry next;
+    applyPluginSourcesToRegistry(next, pc);
+    // Compare with this manager's last publication, even if another caller rescanned
+    // the live registry. Directory enumeration order is not a manifest change.
+    const auto sameRevision = [](const auto& a, const auto& b) {
+      return a == b || (a->dir == b->dir && a->directoryId == b->directoryId && a->contents == b->contents);
+    };
+    if (configUnchanged && std::ranges::is_permutation(next.m_plugins, m_lastManifests, sameRevision)) {
       return;
     }
 
-    applyPluginSourcesToRegistry(PluginRegistry::instance(), pc);
-
+    auto& registry = PluginRegistry::instance();
+    registry = std::move(next);
+    registry.logPublished();
     m_lastApplied = pc;
-    m_lastManifests = std::move(manifests);
+    m_lastManifests = registry.m_plugins;
     m_applied = true;
     // Config changes already drive Application's normal reload callbacks.
     // Manifest-only edits need the same reconciliation as a source update.
@@ -932,11 +912,7 @@ namespace scripting {
         if (!ok) {
           kLog.warn("update '{}': set HEAD failed: {}", sourceName, err);
           if (materialized) {
-            m_lastManifests = manifestSnapshot(m_config.config().plugins);
-            PluginRegistry::instance().scan();
-            if (m_onChanged) {
-              m_onChanged();
-            }
+            refreshAfterExport();
           }
           return;
         }
@@ -970,11 +946,7 @@ namespace scripting {
           kLog.info("source '{}' already up to date", sourceName);
         }
         if (sourceRevisionChanged || materialized) {
-          m_lastManifests = manifestSnapshot(m_config.config().plugins);
-          PluginRegistry::instance().scan(); // re-parse manifests; live .luau changes hot-reload via file watch
-          if (m_onChanged) {
-            m_onChanged(); // rebuild bar + reconcile services for the new revision
-          }
+          refreshAfterExport();
         }
       });
     }).detach();

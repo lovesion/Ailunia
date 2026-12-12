@@ -69,13 +69,20 @@ void LockKeysService::dispatchPoll() {
   refreshNow();
 }
 
+void LockKeysService::onWaylandStateChanged() {
+  if (!hasCachedSysfsLeds()) refreshNow();
+}
+
 void LockKeysService::refreshNow() {
   const LockKeysState previous = m_state;
   const bool hadState = m_hasState;
 
   m_state = readCurrentState();
   m_hasState = true;
-  m_nextRefreshAt = std::chrono::steady_clock::now() + kRefreshInterval;
+  // With no LED files there is nothing new to read between Wayland
+  // modifier events. Keep the hotplug rediscovery deadline, not a 5 Hz poll.
+  m_nextRefreshAt = hasCachedSysfsLeds() ? std::chrono::steady_clock::now() + kRefreshInterval
+                                       : m_nextDiscoveryAttemptAt;
 
   if (hadState && previous != m_state && m_changeCallback) {
     m_changeCallback(previous, m_state);

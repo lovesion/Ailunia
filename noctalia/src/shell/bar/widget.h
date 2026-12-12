@@ -46,6 +46,8 @@ public:
   virtual ~Widget();
 
   virtual void create() = 0;
+  enum class FramePass { LayoutOnly, Requested, All };
+  void prepareFrame(Renderer& renderer, float width, float height, FramePass pass);
   void layout(Renderer& renderer, float containerWidth, float containerHeight) {
     UiPhaseScope layoutPhase(UiPhase::Layout);
     doLayout(renderer, containerWidth, containerHeight);
@@ -63,6 +65,9 @@ public:
   // True when the widget renders a value that changes every second. The bar uses
   // this to decide whether it needs second-precision time ticks at all.
   virtual bool wantsSecondTicks() const { return false; }
+  void onSecondTick() {
+    if (wantsSecondTicks()) requestUpdate();
+  }
   virtual bool onPointerEvent(const PointerEvent& event) {
     (void)event;
     return false;
@@ -173,6 +178,8 @@ protected:
   // wrapper; their own options resolve the same `custom_label` key.
   void markCustomLabelHandled() noexcept { m_customLabelHandled = true; }
   void setRoot(std::unique_ptr<Node> root);
+  // Also used before measuring freshly reconciled plugin children.
+  void applyCommonGlyphVisibility();
   void clearReleasedRoot() noexcept {
     m_outerPtr = nullptr;
     m_innerRoot = nullptr;
@@ -216,6 +223,7 @@ protected:
   bool m_showTooltip = true;
   AnimationManager* m_animations = nullptr;
   UpdateCallback m_updateCallback;
+  bool m_updatePending = false;
   RedrawCallback m_redrawCallback;
   FrameTickRequestCallback m_frameTickRequestCallback;
   PanelToggleCallback m_panelToggleCallback;
@@ -245,7 +253,6 @@ private:
   // in the subtree. Only Glyph-class nodes are affected; image content (tray, taskbar, media
   // artwork) is not. Runs at setRoot() and after every layout; typed `show_glyph` handlers
   // (sysmon, keyboard_layout) also consume the key, and this walk applies on top, idempotently.
-  void applyCommonGlyphVisibility();
   static void hideGlyphNodes(Node& node);
 
   // m_outer owns m_innerRoot as its only child until releaseRoot() hands it to the bar.

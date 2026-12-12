@@ -1,0 +1,17 @@
+revision,trial,configuration,phase,opens,access_groups,closes,manifest_bytes_times_access_groups,reply_ms
+4c33ba7,a1,fresh,start,192,192,162,703664,
+4c33ba7,a1,fresh,reload,36,36,28,131937,5.362
+4c33ba7,a1,fresh,second,36,36,26,131937,5.56
+4c33ba7,a1,fresh,close,0,0,0,0,
+4d33a1c,b1,fresh,start,72,72,72,263874,
+4d33a1c,b1,fresh,reload,24,24,24,87958,6.273
+4d33a1c,b1,fresh,second,24,24,24,87958,4.999
+4d33a1c,b1,fresh,close,0,0,0,0,
+4d33a1c,b2,persisted,start,24,24,24,87958,
+4d33a1c,b2,persisted,reload,24,24,24,87958,4.716
+4d33a1c,b2,persisted,second,24,24,24,87958,4.441
+4d33a1c,b2,persisted,close,0,0,0,0,
+4c33ba7,a2,persisted,start,48,48,39,175916,
+4c33ba7,a2,persisted,reload,36,36,27,131937,6.067
+4c33ba7,a2,persisted,second,36,36,28,131937,5.317
+4c33ba7,a2,persisted,close,0,0,0,0,

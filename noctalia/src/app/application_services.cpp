@@ -1634,7 +1634,7 @@ void Application::initBrightnessAndPipewire() {
 
   try {
     m_pipewireService = std::make_unique<PipeWireService>();
-    m_wirePlumberMixer = std::make_unique<WirePlumberMixer>();
+    m_wirePlumberMixer = std::make_unique<WirePlumberMixer>(*m_pipewireService);
     m_pipewireService->setWirePlumberMixer(m_wirePlumberMixer.get());
     m_wirePlumberMixer->setChangeCallback([svc = m_pipewireService.get()](std::uint32_t id, float volume, bool muted) {
       svc->onMixerVolumeChanged(id, volume, muted);
@@ -1721,8 +1721,8 @@ void Application::initBrightnessAndPipewire() {
     m_umbrielAudioListener = 0;
     m_pipewireSpectrum.reset();
     m_easyEffectsService.reset();
-    m_pipewireService.reset();
     m_wirePlumberMixer.reset();
+    m_pipewireService.reset();
   }
 
   const std::weak_ptr<SoundPlayer> soundPlayer = m_soundPlayer;

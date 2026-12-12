@@ -1,4 +1,5 @@
 #include "render/codecs/codecs.h"
+#include "render/codecs/svg_rasterizer.h"
 #include "tests/test_check.h"
 
 #include <cstdio>
@@ -45,6 +46,20 @@ int main() {
   TEST_CHECK(!image);
   const bool mentionsSeparator = image.error().contains("separator");
   TEST_CHECK(mentionsSeparator);
+
+  // First use after bitmap decoding. A bad input must not poison the
+  // library binding or carry a stylesheet into a later rasterization.
+  const std::string svg = R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 4">)"
+                          R"(<rect width="8" height="4" fill="#ff0000"/></svg>)";
+  const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(svg.data()), svg.size());
+  TEST_CHECK(!codecs::rasterizeSvg(bytes.first(4), 16, {}));
+  auto styled = codecs::rasterizeSvg(bytes, 16, "rect { fill: #00ff00 !important; }");
+  TEST_CHECK(styled && styled->width == 16 && styled->height == 8);
+  TEST_CHECK(styled->rgba.size() == 16 * 8 * 4);
+  TEST_CHECK(styled->rgba[0] == 0 && styled->rgba[1] == 255 && styled->rgba[2] == 0 && styled->rgba[3] == 255);
+  auto plain = codecs::rasterizeSvg(bytes, 8, {});
+  TEST_CHECK(plain && plain->width == 8 && plain->height == 4);
+  TEST_CHECK(plain->rgba[0] == 255 && plain->rgba[1] == 0 && plain->rgba[2] == 0 && plain->rgba[3] == 255);
 
   return 0;
 }

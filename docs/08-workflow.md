@@ -16,6 +16,8 @@ Ailunia/
 
 ## 构建
 
+以下为默认 Vulkan 流程。需要试用 CPU 绘制时，使用独立构建目录并打开 `-Dcpu_renderer=true`，详见[构建、复测和切回默认版](../experiments/rendering/cpu/README.md)。两种构建都使用 zui 的命令接口，CPU 版无需构建 Zig 库。
+
 ```sh
 # 1) zui 封装（Zig）
 cd zui-shim && zig build --release=fast
@@ -86,20 +88,25 @@ awk '/^Rss:/{r=$2}/^Pss:/{p=$2}/^Pss_File:/{f=$2}/^Pss_Anon:/{a=$2}
 ```sh
 AILUNIA_GOLDEN_ONLY=bar ./tools/golden-check.sh
 ./tools/golden-check.sh            # 运行 20 项
-AILUNIA_GOLDEN_ONLY=lockscreen ./tools/golden-check.sh --update   # 仅更新锁屏
+AILUNIA_PARITY_ONLY=control-center ./tools/parity-check.sh --gate
+AILUNIA_GOLDEN_LEGACY=1 AILUNIA_GOLDEN_ONLY=lockscreen ./tools/golden-check.sh
+AILUNIA_GOLDEN_ONLY=lockscreen ./tools/golden-check.sh --update   # 仅重取 GLES 锁屏参照
 ```
 
-五个中文界面用例需要 `zh_CN.UTF-8` locale。启动器使用系统的 `sans-serif`，其余四项使用 Noto Sans 和 Noto Sans CJK SC。Arch / CachyOS 对应字体包为 `noto-fonts` 和 `noto-fonts-cjk`。控制中心首页另需 `python-dbusmock`，它在独立的系统 D-Bus 上提供 Wi-Fi、蓝牙和电源配置。启动器从临时 XDG 目录读取历史全屏图中可见的九个应用，并按桌面主题解析图标。虚拟机缺少原应用图标时会显示通用图标。[历史全屏图](assets/m3-launcher.png) · [测试应用清单](../tests/fixtures/launcher/applications.tsv)
+在客体中配置 `zh_CN.UTF-8`。启动器使用系统的 `sans-serif`，控制中心、剪贴板、插件图层和桌面卡片指定 Noto Sans 和 Noto Sans CJK SC。Arch / CachyOS 对应字体包为 `noto-fonts` 和 `noto-fonts-cjk`。控制中心首页另需 `python-dbusmock`，它在独立的系统 D-Bus 上提供 Wi-Fi、蓝牙和电源配置。启动器从临时 XDG 目录读取历史全屏图中可见的九个应用，并按桌面主题解析图标。虚拟机缺少原应用图标时会显示通用图标。[历史全屏图](assets/m3-launcher.png) · [测试应用清单](../tests/fixtures/launcher/applications.tsv)
 
-完整流程：
+原来的 20 张参考图保留在 [tests/golden](../tests/golden)。其中五项另设 [GLES 参照](../tests/golden/gles)。控制中心旧图的文字靠右，锁屏和半程过渡旧图的背景倒置。编辑器旧图只拍到桌面，遮罩旧图的源尺寸校验未通过。新参照由修正这些绘图路径前的 GLES 运行结果裁取，文件大小和裁剪范围按像素核对。[画面对照与版本](15-ux-audit.md)给出了复现证据。其余 15 项直接使用原图。
 
-1. 固定输出分辨率与缩放（3840×2160 @1.5）。
+常规检查使用 zui。上述五项的 `--update` 显式选择 GLES。更新前先确认截图中确实有对应的内容。`AILUNIA_GOLDEN_LEGACY=1` 只把参考文件切回原图，不能与更新同用。编辑器和遮罩仍以当前启用的测试内容运行，所以两项和原图的差异也包含测试设置变化。
+
+1. 使用默认 1280×720 输出，除另标 1.5× 的顶栏外按 1× 测试。
 2. 每个界面截图：bar、启动器、控制中心、设置、通知、锁屏、OSD、剪贴板。
    普通锁屏先拍桌面，发出锁屏 IPC，等合成器确认已锁定，再检查截图尺寸、画面变化和默认登录面板的横边。
    通过检查的同一帧进入比对或更新。等待超时会报错，默认 20 s，可用 `AILUNIA_LOCK_READY_TIMEOUT` 调整。
    锁屏转场用例按指定进度停帧，只等待锁定确认和截图成功。
-3. 与基线做像素 diff，阈值 3%（允许抗锯齿差异）。
-4. 失败时输出 diff 图，人工判断是"设计差异"还是"回归"。
+3. 编辑器分别取进入前、编辑中和退出后的帧，检查两侧工具和退出恢复。遮罩使用和插件源遮罩等大的纯色测试壁纸。检查卡片外、中心孔和上下实心部分，防止卡片完全消失也被判为通过。
+4. 检查最大通道差超过 8 级的像素占比和全区 RGB 平均绝对差占满量程的比例，分别不得超过 3% 和 1%。双后端测试覆盖完整锁屏及六个快捷按钮，另单独检查原登录框和图标区域。
+5. 截图后先单独请求应用退出，再等待私有会话和合成器结束。检查退出码和完整日志。失败时查看当次的 `shot.png`、`noctalia.log` 和检查输出。
 
 ## 提交纪律
 

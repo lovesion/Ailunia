@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/demand_queue.h"
+
 #include "config/config_types.h"
 #include "core/timer_manager.h"
 #include "render/animation/animation_manager.h"
@@ -7,7 +9,6 @@
 #include "theme/scheme.h"
 #include "ui/palette.h"
 
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,7 +16,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 
 class ConfigService;
 class HttpClient;
@@ -92,7 +92,6 @@ namespace noctalia::theme {
     // Serves the memoized palette, or queues a background decode and reports it pending.
     WallpaperLookup lookupWallpaperGenerated(const ThemeConfig& cfg, const std::string& wallpaperPath);
     void requestWallpaperPalette(const WallpaperPaletteKey& key);
-    void wallpaperWorkerLoop();
     void onWallpaperPaletteDecoded(const WallpaperPaletteKey& key, std::optional<GeneratedPalette> generated);
     void queueResolvedCallback(const GeneratedPalette& generated, std::string_view mode);
     void flushResolvedCallback(bool defer);
@@ -117,10 +116,8 @@ namespace noctalia::theme {
     std::optional<WallpaperPaletteKey> m_wallpaperFailed;
     // Single decode worker; only the newest queued request survives.
     std::mutex m_wallpaperWorkerMutex;
-    std::condition_variable m_wallpaperWorkerCv;
     std::optional<WallpaperPaletteKey> m_wallpaperQueued;
-    bool m_wallpaperWorkerShutdown = false;
-    std::thread m_wallpaperWorker;
+    DemandQueue m_wallpaperWorker{"ail-palette", 1};
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 
     ChangeCallback m_changeCallback;

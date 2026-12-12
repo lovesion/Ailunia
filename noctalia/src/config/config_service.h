@@ -23,6 +23,10 @@
 class IpcService;
 class NotificationManager;
 
+namespace noctalia::config {
+  class ValidationPlugins;
+}
+
 // Diagnostics a caller already computed for an override mutation, so validation does not merge
 // and validate the same tables again. Null members are computed on demand.
 struct OverrideDiagnostics {
@@ -199,15 +203,19 @@ public:
   static void deepMerge(toml::table& base, const toml::table& overlay);
 
 private:
-  void loadAll();
+  using ValidationPlugins = noctalia::config::ValidationPlugins;
+  void loadAll(ValidationPlugins* plugins = nullptr);
   void applyPendingWatchReload();
   static Config makeDefaultConfig();
   static void
   parseConfigTable(const toml::table& tbl, Config& config, bool logSummary, bool logSchemaDiagnostics = true);
   std::optional<Config> configForOverrides(const toml::table& overrides) const;
-  noctalia::config::schema::Diagnostics diagnosticsForOverrides(const toml::table& overrides) const;
+  noctalia::config::schema::Diagnostics
+  diagnosticsForOverrides(const toml::table& overrides, ValidationPlugins* plugins = nullptr) const;
   // Rejects a candidate that adds errors compared to the persisted overrides.
-  bool validateOverrideMutation(const toml::table& candidateOverrides, const OverrideDiagnostics& known = {});
+  bool validateOverrideMutation(
+      const toml::table& candidateOverrides, const OverrideDiagnostics& known = {}, ValidationPlugins* plugins = nullptr
+  );
   bool overridePathEffectiveInTable(
       const std::vector<std::string>& path, const toml::table& overrides, const Config* parsedWith = nullptr
   ) const;
@@ -245,7 +253,7 @@ private:
   void notifyLegacyConfigIssues();
   // Validates m_overridesTable against the persisted table and writes it; restores the persisted
   // table on failure.
-  bool writeOverridesToFile(const OverrideDiagnostics& known = {});
+  bool writeOverridesToFile(const OverrideDiagnostics& known = {}, ValidationPlugins* plugins = nullptr);
   void extractWallpaperFromOverrides();
   void extractWallpaperFromTable(const toml::table& table);
   void syncWallpaperFavoritesToOverridesTable();

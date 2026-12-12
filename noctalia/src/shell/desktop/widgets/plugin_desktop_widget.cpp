@@ -87,8 +87,8 @@ void PluginDesktopWidget::create() {
     if (token == nullptr || !*token) {
       return;
     }
-    if (result.modulePathsKnown) {
-      m_scriptWatcher.setModulePaths(result.modulePaths);
+    if (!m_scriptWatcher.acceptDependencies(result)) {
+      return;
     }
     handleScriptResult(result);
   });
@@ -102,7 +102,7 @@ void PluginDesktopWidget::doLayout(Renderer& renderer) {
   if (m_flex == nullptr) {
     return;
   }
-  if (m_tree.has_value()) {
+  if (m_tree) {
     m_reconciler.setScale(contentScale());
     m_reconciler.reconcile(*m_flex, *m_tree, renderer);
     m_treeDirty = false;
@@ -178,8 +178,7 @@ void PluginDesktopWidget::handleScriptResult(const scripting::ScriptResult& resu
     m_updateIntervalMs = std::max(16, *patch.updateIntervalMs);
     startUpdateTimer();
   }
-  if (patch.uiTree.has_value() && (!m_tree.has_value() || *patch.uiTree != *m_tree)) {
-    m_tree = *patch.uiTree;
+  if (ui::adoptTree(m_tree, patch.uiTree)) {
     m_treeDirty = true;
     requestLayout();
   }
@@ -232,11 +231,13 @@ void PluginDesktopWidget::startUpdateTimer() {
 
 void PluginDesktopWidget::setupScriptWatch() {
   m_scriptWatcher.start(m_fileWatcher, m_sourcePath, [this] { reloadScript(); });
+  m_scriptWatcher.trackEntry(m_entryId, m_runtime);
 }
 
 void PluginDesktopWidget::teardownScriptWatch() { m_scriptWatcher.stop(); }
 
 void PluginDesktopWidget::reloadScript() {
+  m_sourcePath = m_scriptWatcher.entryPath();
   std::string source = readFile(m_sourcePath);
   auto name = m_sourcePath.filename().string();
   if (source.empty() || m_runtime == nullptr) {

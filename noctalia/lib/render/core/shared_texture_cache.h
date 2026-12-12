@@ -1,10 +1,9 @@
 #pragma once
 
+#include "core/demand_queue.h"
 #include "core/poll_source.h"
 #include "render/core/texture_handle.h"
 
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -13,7 +12,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -22,6 +20,7 @@ class GlSharedContext;
 class RenderBackend;
 class TextureManager;
 struct LoadedImageFile;
+struct ZuiTextureData;
 
 enum class SharedTextureKind : std::uint8_t {
   Color,
@@ -190,7 +189,7 @@ private:
     // Every request of the batch that reduces to this size; they share one upload.
     std::vector<SharedTextureRequest> requests;
     std::vector<std::uint8_t> pixels;
-    std::vector<std::uint8_t> packedOpaque;
+    std::shared_ptr<const ZuiTextureData> zuiBackup;
     int width = 0;
     int height = 0;
     int sourceWidth = 0;
@@ -228,7 +227,7 @@ private:
   void upload(const EntryKey& key, Entry& entry, const DecodedImage& image, std::vector<EntryKey>& changed);
   void uploadPixels(
       const EntryKey& key, Entry& entry, const std::uint8_t* pixels, int width, int height, int sourceWidth,
-      int sourceHeight, bool opaque, bool mipmap, const std::vector<std::uint8_t>& packedOpaque = {}
+      int sourceHeight, bool opaque, bool mipmap, const ZuiTextureData* zuiBackup = nullptr
   );
   void unloadEntry(const EntryKey& key, Entry& entry);
   TextureManager* textureManagerFor(const EntryKey& key) const;
@@ -236,18 +235,15 @@ private:
   // reloadResidentTextures() requeues whatever could not be uploaded.
   [[nodiscard]] bool makeCurrentFor(const EntryKey& key);
 
-  void workerLoop();
+  void decodeBatch();
   void pushResult(DecodedImage image);
   void signalMain();
 
   GlSharedContext* m_sharedGl = nullptr;
   std::unique_ptr<TextureManager> m_textureManager;
   int m_eventFd = -1;
-  std::thread m_worker;
-  std::atomic<bool> m_shutdown{false};
-
-  mutable std::mutex m_queueMutex;
-  std::condition_variable m_queueCv;
+  DemandQueue m_decodes{"ail-wallpaper", 1};
+  std::mutex m_queueMutex;
   std::deque<SharedTextureRequest> m_jobQueue;
 
   std::mutex m_resultMutex;

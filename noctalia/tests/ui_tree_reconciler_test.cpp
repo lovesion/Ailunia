@@ -260,13 +260,13 @@ int main() {
     tree.children.push_back(makeLabel("X"));
     reconciler.reconcile(host, tree, renderer);
     auto* column = dynamic_cast<Flex*>(host.children().front().get());
-    Node* labelNode = column != nullptr ? column->children()[0].get() : nullptr;
+    TEST_CHECK(column != nullptr && column->children().size() == 1);
+    TEST_CHECK(dynamic_cast<Label*>(column->children().front().get()) != nullptr);
 
     tree.children[0] = makeNode("box");
     TEST_CHECK(reconciler.reconcile(host, tree, renderer));
     if (column != nullptr) {
       TEST_CHECK(column->children().size() == 1);
-      TEST_CHECK(column->children()[0].get() != labelNode);
       TEST_CHECK(dynamic_cast<Box*>(column->children()[0].get()) != nullptr);
     }
 
@@ -902,7 +902,9 @@ int main() {
 
     // A changed option set (bare strings included) rebuilds the segments in
     // place; an unchanged re-render keeps them, and the callback reports the
-    // new option's value.
+    // new option's value. An allocator may reuse the old button address.
+    int marker = 0;
+    buttons[0]->setUserData(&marker);
     tree.props["options"] = std::vector<ui::UiOption>{
         {.label = "dark", .glyph = {}, .value = "dark"},
         {.label = "auto", .glyph = {}, .value = "auto"},
@@ -911,9 +913,12 @@ int main() {
     TEST_CHECK(host.children().front().get() == seg);
     TEST_CHECK(seg->selectedIndex() == 0);
     Button* rebuilt = seg != nullptr ? findFirst<Button>(*seg) : nullptr;
-    TEST_CHECK(rebuilt != nullptr && rebuilt != buttons[0]);
+    TEST_CHECK(rebuilt != nullptr && rebuilt->userData() != &marker);
+    TEST_CHECK(rebuilt->label() != nullptr && rebuilt->label()->text() == "dark");
+    rebuilt->setUserData(&marker);
     TEST_CHECK(!reconciler.reconcile(host, tree, renderer));
     TEST_CHECK(findFirst<Button>(*seg) == rebuilt);
+    TEST_CHECK(rebuilt->userData() == &marker);
     seg->setSelectedIndex(1);
     TEST_CHECK(callbackText == "auto");
 
@@ -2327,6 +2332,10 @@ int main() {
     TEST_CHECK(graph != nullptr);
     TEST_CHECK(dynamic_cast<InputArea*>(host.children().front().get()) == nullptr);
     TEST_CHECK(graph != nullptr && graph->width() == 100.0F && graph->height() == 50.0F);
+    const auto* line = findFirst<GraphNode>(*graph);
+    TEST_CHECK(line != nullptr && line->style().scroll1 == 0 && line->style().scroll2 == 0 && line->style().scroll3 == 0);
+    graph->setScroll(0.5F);
+    TEST_CHECK(line->style().scroll1 == 0.5F && line->style().scroll2 == 0.5F && line->style().scroll3 == 0.5F);
   }
 
   // Graph: onPointerMove wraps the control in a hover-only InputArea (no
@@ -2449,12 +2458,12 @@ int main() {
     tree.props.emplace("height", 50.0);
     tree.props.emplace("onPointerMove", std::string("track"));
     reconciler.reconcile(host, tree, renderer);
-    Node* wrapperBefore = host.children().front().get();
+    TEST_CHECK(dynamic_cast<InputArea*>(host.children().front().get()) != nullptr);
 
     tree.props.erase("onPointerMove");
     reconciler.reconcile(host, tree, renderer);
     TEST_CHECK(dynamic_cast<InputArea*>(host.children().front().get()) == nullptr);
-    TEST_CHECK(host.children().front().get() != wrapperBefore);
+    TEST_CHECK(dynamic_cast<Graph*>(host.children().front().get()) != nullptr);
   }
 
   // Graph: onPointerLeave alone still wraps the graph and reports the exit.

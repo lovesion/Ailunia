@@ -2,18 +2,16 @@
 
 #include "calendar/ical_parser.h"
 #include "core/deferred_call.h"
+#include "core/demand_queue.h"
 #include "core/log.h"
 #include "time/time_format.h"
 
-#include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
-#include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
+#include <stop_token>
 #include <utility>
 
 namespace calendar {
@@ -99,20 +97,12 @@ namespace calendar {
       EventCallback callback;
     };
 
-    State() : m_worker([this](const std::stop_token& stopToken) { workerLoop(stopToken); }) {}
-
     ~State() { stop(); }
 
     bool enqueue(ParseRequest request) {
-      {
-        std::scoped_lock lock(m_mutex);
-        if (m_stopping) {
-          return false;
-        }
-        m_requests.push_back(std::move(request));
-      }
-      m_cv.notify_one();
-      return true;
+      return m_queue.post([this, request = std::move(request)]() mutable {
+        process(std::move(request), m_stop.get_token());
+      });
     }
 
     void deliver(EventCallback callback, SyncFailure failure, std::vector<CalendarEvent> events) {
@@ -127,23 +117,12 @@ namespace calendar {
     }
 
     void stop() {
-      m_worker.request_stop();
-      {
-        std::scoped_lock lock(m_mutex);
-        m_stopping = true;
-        m_requests.clear();
-      }
-      m_cv.notify_one();
-      if (m_worker.joinable()) {
-        m_worker.join();
-      }
+      m_stop.request_stop();
+      m_queue.stop();
     }
 
   private:
-    bool accepting() const {
-      std::scoped_lock lock(m_mutex);
-      return !m_stopping;
-    }
+    bool accepting() const { return !m_stop.stop_requested(); }
 
     static std::pair<SyncFailure, std::vector<CalendarEvent>>
     parse(const ParseRequest& request, std::stop_token stopToken) {
@@ -216,32 +195,16 @@ namespace calendar {
       return {SyncFailure::None, std::move(events)};
     }
 
-    void workerLoop(const std::stop_token& stopToken) {
-      while (true) {
-        ParseRequest request;
-        {
-          std::unique_lock lock(m_mutex);
-          m_cv.wait(lock, [this] { return m_stopping || !m_requests.empty(); });
-          if (m_stopping) {
-            return;
-          }
-          request = std::move(m_requests.front());
-          m_requests.pop_front();
-        }
-
-        auto [failure, events] = parse(request, stopToken);
-        if (stopToken.stop_requested()) {
-          return;
-        }
-        deliver(std::move(request.callback), failure, std::move(events));
+    void process(ParseRequest request, std::stop_token stopToken) {
+      auto [failure, events] = parse(request, stopToken);
+      if (stopToken.stop_requested()) {
+        return;
       }
+      deliver(std::move(request.callback), failure, std::move(events));
     }
 
-    mutable std::mutex m_mutex;
-    std::condition_variable m_cv;
-    std::deque<ParseRequest> m_requests;
-    bool m_stopping = false;
-    std::jthread m_worker;
+    std::stop_source m_stop;
+    DemandQueue m_queue{"ail-caldav", 1};
   };
 
   CalDavClient::CalDavClient(HttpClient& http)

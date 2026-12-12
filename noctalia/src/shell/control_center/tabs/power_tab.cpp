@@ -125,6 +125,7 @@ std::unique_ptr<Flex> PowerTab::create() {
   });
 
   auto scroll = ui::scrollView({
+      .out = &m_cardsScroll,
       .contentScale = scale,
       .scrollbarVisible = true,
       .flexGrow = 1.0F,
@@ -146,6 +147,27 @@ std::unique_ptr<Flex> PowerTab::create() {
   buildPeripheralsCard(*content, scale);
 
   m_root->addChild(std::move(scroll));
+  m_root->addChild(
+      ui::column(
+          {.out = &m_emptyState,
+           .align = FlexAlign::Center,
+           .justify = FlexJustify::Center,
+           .gap = Style::spaceSm * scale,
+           .flexGrow = 1.0F,
+           .visible = false},
+          ui::glyph({
+              .glyph = "plug",
+              .glyphSize = Style::fontSizeHeader * scale,
+              .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+          }),
+          ui::label({
+              .text = i18n::tr("control-center.power.empty"),
+              .fontSize = Style::fontSizeBody * scale,
+              .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
+              .textAlign = TextAlign::Center,
+          })
+      )
+  );
 
   return tab;
 }
@@ -324,7 +346,8 @@ void PowerTab::buildProfilesCard(Flex& root, float scale) {
   );
   card->addChild(std::move(inhibitedRow));
 
-  root.addChild(std::move(card));
+  // Profiles may arrive after the other cards have already been built.
+  root.insertChildAt(m_statusCard != nullptr ? 1U : 0U, std::move(card));
 }
 
 void PowerTab::buildHealthCard(Flex& root, float scale) {
@@ -397,6 +420,8 @@ void PowerTab::buildPeripheralsCard(Flex& root, float scale) {
 
 void PowerTab::onClose() {
   m_root = nullptr;
+  m_cardsScroll = nullptr;
+  m_emptyState = nullptr;
   m_statusCard = nullptr;
   m_statusGlyph = nullptr;
   m_percentLabel = nullptr;
@@ -429,6 +454,7 @@ void PowerTab::doLayout(Renderer& renderer, float contentWidth, float bodyHeight
   }
   rebuildPeripherals();
   rebuildChargeLimits();
+  syncEmptyState();
   m_root->setSize(contentWidth, bodyHeight);
   m_root->layout(renderer);
 }
@@ -439,6 +465,17 @@ void PowerTab::doUpdate(Renderer& /*renderer*/) {
   syncPowerProfiles();
   syncBatteryHealth();
   rebuildPeripherals();
+  syncEmptyState();
+}
+
+void PowerTab::syncEmptyState() {
+  if (m_cardsScroll == nullptr || m_emptyState == nullptr) {
+    return;
+  }
+  const auto& cards = m_cardsScroll->content()->children();
+  const bool hasContent = std::ranges::any_of(cards, [](const auto& card) { return card->visible(); });
+  m_cardsScroll->setVisible(hasContent);
+  m_emptyState->setVisible(!hasContent);
 }
 
 void PowerTab::rebuildChargeLimits() {
@@ -683,7 +720,18 @@ void PowerTab::syncBatteryStatus() {
 }
 
 void PowerTab::syncPowerProfiles() {
-  if (m_profiles == nullptr || m_powerProfiles == nullptr || m_profileOrder.empty()) {
+  if (m_powerProfiles == nullptr || m_cardsScroll == nullptr) {
+    return;
+  }
+  const auto& available = m_powerProfiles->profiles();
+  if (m_profilesCard == nullptr && !available.empty()) {
+    buildProfilesCard(*m_cardsScroll->content(), contentScale());
+  }
+  if (m_profilesCard == nullptr || m_profiles == nullptr) {
+    return;
+  }
+  m_profilesCard->setVisible(!available.empty());
+  if (available.empty()) {
     return;
   }
 

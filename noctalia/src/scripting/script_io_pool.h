@@ -1,12 +1,9 @@
 #pragma once
 
-#include <condition_variable>
+#include "core/demand_queue.h"
+
 #include <cstddef>
-#include <deque>
 #include <functional>
-#include <mutex>
-#include <thread>
-#include <vector>
 
 namespace scripting {
 
@@ -23,17 +20,8 @@ namespace scripting {
 
   private:
     explicit ScriptIoPool(std::size_t workerCount = 2);
-    ~ScriptIoPool();
-
-    void runWorker();
-
     static constexpr std::size_t kMaxQueuedTasks = 64;
-
-    std::mutex m_mutex;
-    std::condition_variable m_cv;
-    std::deque<std::function<void()>> m_tasks;
-    std::vector<std::thread> m_workers;
-    bool m_stopping = false;
+    DemandQueue m_queue;
   };
 
 } // namespace scripting

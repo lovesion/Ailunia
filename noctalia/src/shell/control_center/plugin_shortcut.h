@@ -76,6 +76,7 @@ private:
   std::string m_iconOff = "circle";
   bool m_active = false;
   bool m_enabled = true;
+  bool m_panelOpen = true;
   Timer m_updateTimer;
   int m_updateIntervalMs = 1000;
   std::filesystem::file_time_type m_loadedSourceMtime;

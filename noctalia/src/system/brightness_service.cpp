@@ -2,6 +2,7 @@
 
 #include "compositors/compositor_platform.h"
 #include "config/config_types.h"
+#include "core/demand_queue.h"
 #include "core/inotify/inotify.h"
 #include "core/log.h"
 #include "core/timer_manager.h"
@@ -40,7 +41,6 @@
 #include <string_view>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
@@ -766,7 +766,8 @@ struct BrightnessService::Impl {
 
   std::mutex workerMutex;
   std::condition_variable workerCv;
-  std::thread workerThread;
+  DemandQueue ddcQueue{"ail-ddc", 1};
+  bool workerScheduled = false;
   std::shared_ptr<std::atomic<bool>> workerCancel = std::make_shared<std::atomic<bool>>(false);
   bool workerStop = false;
   std::optional<DdcDetectJob> pendingDetect;
@@ -783,14 +784,11 @@ struct BrightnessService::Impl {
         activeConfig(std::move(config)), locationConfig(std::move(location)), retryDelays(ddcRetryDelays),
         timing(scheduleTiming), clock(clockFn ? std::move(clockFn) : [] { return std::chrono::system_clock::now(); }) {
     setupPollFds();
-    workerThread = std::thread([this] { workerLoop(); });
   }
 
   ~Impl() {
     requestStop();
-    if (workerThread.joinable()) {
-      workerThread.join();
-    }
+    ddcQueue.stop();
     clearBacklightWatches();
     if (epollFd >= 0) {
       ::close(epollFd);
@@ -1183,7 +1181,7 @@ struct BrightnessService::Impl {
     }
     std::scoped_lock lock(workerMutex);
     pendingDetect = std::move(job);
-    workerCv.notify_all();
+    wakeWorkerLocked();
   }
 
   std::set<std::string> missingDdcConnectors() const {
@@ -1551,7 +1549,7 @@ struct BrightnessService::Impl {
     std::scoped_lock lock(workerMutex);
     pendingWrites[display.pub.id] = job;
     pendingRefreshes.erase(display.pub.id);
-    workerCv.notify_all();
+    wakeWorkerLocked();
   }
 
   void queueDdcRefreshes() {
@@ -1578,7 +1576,18 @@ struct BrightnessService::Impl {
       };
     }
 
-    workerCv.notify_all();
+    if (!pendingRefreshes.empty()) wakeWorkerLocked();
+  }
+
+  // Keep the write/refresh coalescing and retry deadline on a single worker.
+  // Machines without DDC displays never need a waiting thread.
+  void wakeWorkerLocked() {
+    if (workerStop) return;
+    if (workerScheduled) {
+      workerCv.notify_one();
+      return;
+    }
+    workerScheduled = ddcQueue.post([this] { workerLoop(); });
   }
 
   void workerLoop() {
@@ -1615,7 +1624,8 @@ struct BrightnessService::Impl {
             const auto dueAt = pendingDetect->dueAt;
             workerCv.wait_until(lock, dueAt);
           } else {
-            workerCv.wait(lock);
+            workerScheduled = false;
+            return;
           }
         }
       }

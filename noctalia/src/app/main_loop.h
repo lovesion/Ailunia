@@ -25,6 +25,4 @@ private:
   // Absolute deadline by which each source must next be dispatched, armed from
   // the timeout it advertised and retained across iterations until it fires.
   std::unordered_map<PollSource*, std::chrono::steady_clock::time_point> m_sourceDeadlines;
-  // Last reclaim run; the loop wakes for the next one instead of on a fixed tick.
-  std::chrono::steady_clock::time_point m_lastTrim = std::chrono::steady_clock::now();
 };

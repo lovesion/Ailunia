@@ -47,12 +47,6 @@ check() {
         "AILUNIA_LOCK_DISABLE_SCREENCOPY=1"
       )
     fi
-    if [ "$surface" = "screen-recorder-overlay" ]; then
-      args+=(
-        "AILUNIA_PLUGIN_ID=noctalia/screen_recorder"
-        "AILUNIA_PLUGIN_PATH=$HOME/.local/state/noctalia/plugins/materialized/official/screen_recorder"
-      )
-    fi
     if [ "$name" = "lockscreen" ]; then
       args+=("AILUNIA_LOCK=1" "AILUNIA_LOCK_WAIT=8" "AILUNIA_LOCK_TRANSITION_MS=0")
     fi
@@ -62,7 +56,17 @@ check() {
     if [ -n "$scale" ]; then
       args+=("AILUNIA_SCALE=$scale")
     fi
-    if ! env "${args[@]}" "$root/tools/zui-app-check.sh" >"$base/check-$name-$renderer.log" 2>&1; then
+    local -a capture=("$root/tools/zui-app-check.sh")
+    case "$name" in
+      control-center|desktop-editor|plugin-wallpaper-mask|lockscreen|lockscreen-transition)
+        args+=("LC_ALL=zh_CN.UTF-8" "LANGUAGE=zh_CN")
+        ;;
+    esac
+    if [ "$name" = control-center ]; then
+      args+=("AILUNIA_GOLDEN_FIXTURE=1")
+      capture=(python3 "$root/tests/fixtures/control-center/private-services.py" "${capture[@]}")
+    fi
+    if ! env "${args[@]}" "${capture[@]}" >"$base/check-$name-$renderer.log" 2>&1; then
       echo "parity: $name $renderer render failed" >&2
       tail -20 "$base/check-$name-$renderer.log" >&2
       exit 1
@@ -86,16 +90,24 @@ if a.size != b.size:
     sys.exit(1)
 if not (0 <= left < right <= a.width and 0 <= top < bottom <= a.height):
     sys.exit(f"parity: {name} crop {crop} outside screenshot {a.size}")
-a = a.crop((left, top, right, bottom))
-b = b.crop((left, top, right, bottom))
-diff = ImageChops.difference(a, b)
-pixels = list(diff.getdata())
-changed = sum(1 for r, g, bl in pixels if max(r, g, bl) > 8)
-mean = sum((r + g + bl) / 3 for r, g, bl in pixels) / (len(pixels) * 255.0) * 100.0
-changed_pct = 100.0 * changed / len(pixels)
-print(f"parity: {name} {a.size[0]}x{a.size[1]} changed={changed_pct:.2f}% mean={mean:.3f}%")
-if gate and (changed_pct > 3.0 or mean > 1.0):
-    sys.exit(1)
+def compare(label, area):
+    diff = ImageChops.difference(a.crop(area), b.crop(area))
+    pixels = list(diff.getdata())
+    changed = sum(1 for rgb in pixels if max(rgb) > 8)
+    mean = sum(sum(rgb) for rgb in pixels) / (len(pixels) * 3 * 255) * 100
+    changed_pct = 100.0 * changed / len(pixels)
+    print(f"parity: {label} {diff.width}x{diff.height} changed={changed_pct:.2f}% mean={mean:.3f}%")
+    if gate and (changed_pct > 3.0 or mean > 1.0):
+        sys.exit(1)
+
+
+compare(name, (left, top, right, bottom))
+# Keep the narrow controls checks as well. A full-screen average alone
+# can miss localized regressions in the login box or shortcut icons.
+if name == "lockscreen":
+    compare("lockscreen-login", (230, 520, 1050, 600))
+if name == "control-center":
+    compare("control-center-icons", (735, 305, 935, 360))
 PY
 }
 
@@ -107,8 +119,8 @@ check plugin-panel "360,50,920,450" plugin-panel
 check plugin-wallpaper-mask "360,150,920,570" plugin-wallpaper-mask
 check lockscreen-transition "280,120,1000,620" lockscreen-transition
 check screen-recorder-overlay "260,100,1020,640" screen-recorder-overlay
-check lockscreen "230,520,1050,600"
-check control-center "735,305,935,360" control-center
+check lockscreen "0,0,1280,720"
+check control-center "720,300,935,540" control-center
 check notification "0,50,1280,200" notification
 check osd "480,30,800,120" osd
 check clipboard "270,70,1010,650" clipboard

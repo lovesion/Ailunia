@@ -391,6 +391,7 @@
     "power": {
       "battery": "電池",
       "design-capacity": "額定設計容量",
+      "empty": "暫無電源資訊",
       "health": "電池健康度",
       "performance-inhibited": "效能模式不可用",
       "peripherals": "已連接的裝置",

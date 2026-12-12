@@ -2,6 +2,7 @@
 
 #include "render/backend/render_backend.h"
 #include "shell/render/programs/wallpaper_sampling_glsl.h"
+#include "shell/wallpaper/wallpaper_geometry.h"
 
 #include <algorithm>
 #include <cmath>
@@ -714,14 +715,6 @@ void drawWallpaper(RenderBackend& backend, const WallpaperDrawParams& params) {
       backend.drawFullscreenTint(params.fillColor);
     }
 
-    RenderImageFitMode fit = RenderImageFitMode::Cover;
-    const int mode = static_cast<int>(std::lround(params.fillMode));
-    if (mode == 2) {
-      fit = RenderImageFitMode::Contain;
-    } else if (mode == 3) {
-      fit = RenderImageFitMode::Stretch;
-    }
-
     const auto drawLayer = [&](const WallpaperLayer& layer, float opacity) {
       if (opacity <= 0.0F) {
         return;
@@ -735,7 +728,7 @@ void drawWallpaper(RenderBackend& backend, const WallpaperDrawParams& params) {
       if (layer.texture == 0) {
         return;
       }
-      backend.drawImage(
+      backend.drawImage(projectWallpaperImage(
           RenderImageDraw{
               .texture = layer.texture,
               .surfaceWidth = params.surfaceWidth,
@@ -743,20 +736,33 @@ void drawWallpaper(RenderBackend& backend, const WallpaperDrawParams& params) {
               .width = params.quadWidth,
               .height = params.quadHeight,
               .opacity = opacity,
-              .fitMode = fit,
               .textureWidth = layer.imageWidth,
               .textureHeight = layer.imageHeight,
               .transform = params.transform,
-          }
-      );
+          },
+          params.fillMode, params.span
+      ));
     };
 
     const float progress = std::clamp(params.progress, 0.0F, 1.0F);
-    if (progress > 0.0F && (params.to.texture != 0 || params.to.kind == WallpaperSourceKind::Color)) {
-      drawLayer(params.from, 1.0F - progress);
-      drawLayer(params.to, progress);
-    } else {
+    if (!params.to.valid() || progress <= 0.0F) {
       drawLayer(params.from, 1.0F);
+    } else if (progress >= 1.0F) {
+      drawLayer(params.to, 1.0F);
+    } else {
+      // Source-over already attenuates the lower image by the upper alpha.
+      // Place a fully opaque source on top so each image is weighted once.
+      const auto mode = static_cast<WallpaperFillMode>(std::lround(params.fillMode));
+      if (wallpaperCoversOpaquely(params.to, mode)) {
+        drawLayer(params.from, 1.0F);
+        drawLayer(params.to, progress);
+      } else if (wallpaperCoversOpaquely(params.from, mode)) {
+        drawLayer(params.to, 1.0F);
+        drawLayer(params.from, 1.0F - progress);
+      } else {
+        drawLayer(params.from, 1.0F - progress);
+        drawLayer(params.to, progress);
+      }
     }
     return;
   }

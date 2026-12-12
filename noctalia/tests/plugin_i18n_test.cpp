@@ -82,8 +82,11 @@ int main() {
   registry.scan();
   const auto resolved = registry.resolve("test/example:hello");
   scripting::PluginTranslationCatalog catalog;
+  scripting::PluginTranslationCatalog english;
   if (resolved.has_value()) {
     catalog.load(resolved->pluginDir);
+    i18n::Service::instance().setLanguage("en");
+    english.load(resolved->pluginDir);
   }
 
   std::error_code ec;
@@ -101,6 +104,7 @@ int main() {
   TEST_CHECK(catalog.has("settings.mode.label"));
   // active language should override English
   TEST_CHECK(catalog.translate("settings.mode.label") == "Mode FR");
+  TEST_CHECK(english.translate("settings.mode.label") == "Mode");
   // English fallback should interpolate
   TEST_CHECK(catalog.translate("settings.mode.description", {{"name", "display"}}) == "Choose display mode");
   TEST_CHECK(catalog.translate("settings.missing") == "settings.missing");

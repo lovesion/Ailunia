@@ -1,9 +1,12 @@
 #pragma once
 
+#include <span>
+#include <string_view>
+
 namespace noctalia::ipc {
 
-  // Entry point for `noctalia msg <command> [args...]`. Returns a process exit
-  // code. Forwards the command to the running instance over the IPC socket.
-  int runCli(int argc, char* argv[]);
+  // Both entry points pass only the command and its arguments. They share
+  // the command schema, quoting, request encoding and IPC transport.
+  int runCli(std::string_view invocation, std::span<char* const> args);
 
 } // namespace noctalia::ipc

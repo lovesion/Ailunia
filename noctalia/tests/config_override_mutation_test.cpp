@@ -6,6 +6,7 @@
 #include "config/config_migrations.h"
 #include "config/config_service.h"
 #include "config/config_types.h"
+#include "core/inotify/inotify.h"
 #include "shell/tray/tray_settings.h"
 #include "tests/test_check.h"
 
@@ -84,6 +85,63 @@ namespace {
     TEST_CHECK(readFile(settingsPath) == migratedText);
     TEST_CHECK(readFile(configPath) == configText);
     TEST_CHECK(readFile(includePath) == includeText);
+  }
+
+  void checkPluginValidationSnapshot(const std::filesystem::path& root) {
+    const auto manifest = root / "data" / "noctalia" / "plugins" / "demo" / "plugin.toml";
+    const auto settings = root / "state" / "noctalia" / "settings.toml";
+    const std::vector<std::string> flag{"plugin_settings", "test/demo", "flag"};
+    const std::string prefix =
+        "id = 'test/demo'\nname = 'Demo'\nversion = '1.0.0'\nplugin_api = 3\n"
+        "[[widget]]\nid = 'main'\nentry = 'main.luau'\n"
+        "[[setting]]\nkey = 'flag'\nlabel_key = 'settings.flag.label'\n";
+    const std::string boolManifest = prefix + "type = 'bool'\ndefault = false\n";
+    writeFile(manifest, boolManifest);
+    writeFile(root / "config" / "noctalia" / "config.toml", "[plugins]\nsource = []\nenabled = ['test/demo']\n");
+    TEST_CHECK(::setenv("NOCTALIA_CONFIG_HOME", (root / "config").c_str(), 1) == 0);
+    TEST_CHECK(::setenv("NOCTALIA_DATA_HOME", (root / "data").c_str(), 1) == 0);
+    TEST_CHECK(::setenv("XDG_STATE_HOME", (root / "state").c_str(), 1) == 0);
+
+    ConfigService config;
+    Inotify reads;
+    // Interleave opens so consecutive read-only closes cannot coalesce.
+    TEST_CHECK(reads.watch(manifest, IN_OPEN | IN_CLOSE_NOWRITE).has_value());
+    const auto takeReads = [&] {
+      int count = 0;
+      reads.drain([&](const inotify_event* event) {
+        if ((event->mask & IN_CLOSE_NOWRITE) != 0) {
+          ++count;
+        }
+      });
+      return count;
+    };
+
+    int reloads = 0;
+    config.addReloadCallback([&] {
+      if (++reloads != 1) {
+        return;
+      }
+      // First write includes the migration of the new settings file.
+      TEST_CHECK(takeReads() == 1);
+      const auto before = readFile(settings);
+      const auto migrated = toml::parse(before);
+      TEST_CHECK(migrated["config_version"].value<std::int64_t>() == noctalia::config::currentConfigVersion());
+      writeFile(manifest, prefix + "type = 'string'\ndefault = ''\n");
+      TEST_CHECK(!config.setOverride(flag, true));
+      TEST_CHECK(takeReads() == 1 && readFile(settings) == before);
+    });
+    TEST_CHECK(config.setOverride({"shell", "font_family"}, std::string("Test Sans")));
+    TEST_CHECK(reloads == 1 && !config.hasOverride(flag));
+    writeFile(manifest, boolManifest);
+    TEST_CHECK(config.setOverride(flag, true));
+    TEST_CHECK(reloads == 2 && config.hasOverride(flag) && takeReads() == 1);
+    config.forceReload();
+    TEST_CHECK(reloads == 3 && takeReads() == 1);
+
+    // The candidate, persisted baseline and reloaded file now alternate between
+    // different enabled lists. Each change requires a fresh view.
+    TEST_CHECK(config.setOverride({"plugins", "enabled"}, std::vector<std::string>{"test/demo", "test/other"}));
+    TEST_CHECK(reloads == 4 && takeReads() == 3);
   }
 
 } // namespace
@@ -269,5 +327,6 @@ int main() {
     TEST_CHECK(config.config().location.customSchedule);
   }
 
+  checkPluginValidationSnapshot(root / "plugin-validation");
   return 0;
 }

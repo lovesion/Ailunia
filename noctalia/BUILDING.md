@@ -127,7 +127,7 @@ PipeWire libraries/headers are sufficient to build Noctalia, but the PipeWire da
 
 Credential and encrypted-state persistence requires a Secret Service provider at runtime, such as GNOME Keyring, KWallet, or KeePassXC. `libsecret` is the client library and does not provide the session service by itself. Noctalia continues to run when no provider is available, but features requiring durable secrets cannot persist them. CalDAV accounts may instead read their password from one explicitly configured regular file, which supports secret provisioners such as agenix and sops-nix without installing a Secret Service provider. Google refresh tokens and other writable credentials still require Secret Service. Encrypted state, including clipboard history and the calendar event cache, may instead read one storage master key from an explicitly configured file.
 
-`jemalloc` is recommended but optional. It reduces memory fragmentation in long-running sessions, and on glibc systems it is used automatically when detected. Use Meson's `-Djemalloc=enabled` or `-Djemalloc=disabled` option to require or disable it explicitly.
+`jemalloc` is optional. With `-Djemalloc=auto`, Ailunia uses the system allocator for zui builds. GLES-only builds on glibc still use jemalloc when detected. Use `-Djemalloc=enabled` to opt in on glibc or `-Djemalloc=disabled` to use the system allocator explicitly. See the [same-machine comparison](../docs/16-memory.md).
 
 Sanitizer runtime packages are only needed for ASan/UBSan builds configured with `just configure asan`.
 
@@ -176,12 +176,14 @@ just build
 just run
 ```
 
-Unit tests are not compiled by `just build`, which targets only the Noctalia executable and its PAM helper. Build and run them explicitly with `just test` (use `just test release` to force them on for a release build). Direct Meson users can control test target generation with the `-Dtests=enabled|disabled|auto` option. Production sources compile once into an internal static library shared by the shell and test executables.
+`just build` builds the shell, the lightweight `ailuniactl` command client and the PAM helper. Build and run unit tests with `just test` (use `just test release` to force them on for a release build). Direct Meson users can control test target generation with the `-Dtests=enabled|disabled|auto` option. Production sources compile once into an internal static library shared by the shell and test executables.
 
 Meson installs the binary, the lock screen PAM helper and shipped assets using the normal prefix layout:
 
 ```text
-/usr/local/bin/noctalia
+/usr/local/bin/ailunia
+/usr/local/bin/ailuniactl
+/usr/local/bin/noctalia -> ailunia
 /usr/local/libexec/noctalia/noctalia-pam-helper
 /usr/local/share/noctalia/assets/...
 ```

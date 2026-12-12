@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/timer_manager.h"
 #include "render/animation/animation_manager.h"
 #include "render/core/shared_texture_cache.h"
 #include "render/scene/input_dispatcher.h"
@@ -10,9 +11,11 @@
 #include "shell/render/wallpaper_mask_node.h"
 #include "shell/wayland/layer_surface.h"
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -43,10 +46,12 @@ public:
   void requestUpdate();
   void requestLayout();
   void requestRedraw();
-  void setWallpaperMasks(const OutputWallpaperMaskMap& masks);
+  void setWallpaperMasks(const OutputWallpaperMaskMap& masks, std::string_view publishedOutput = {});
   bool onPointerEvent(const PointerEvent& event);
 
 private:
+  friend class DesktopWidgetsHostTestAccess;
+
   struct DesktopWidgetInstance {
     DesktopWidgetState state;
     std::string effectiveOutputName;
@@ -69,6 +74,10 @@ private:
     // Held until the mask's source dimensions have been checked against the wallpaper's.
     SharedTextureCache::Lease wallpaper;
     bool validated = false;
+    // A same-path publication may arrive while the previous file is still decoding.
+    bool republished = false;
+    std::optional<std::chrono::steady_clock::time_point> retryAfter;
+    Timer retry;
   };
 
   void syncInstances();
@@ -80,8 +89,12 @@ private:
   TextureCoverage wallpaperMaskCoverage(const std::string& outputName) const;
   // Re-targets every mask after output geometry or the wallpaper fill mode may have changed.
   void refreshWallpaperMasks();
-  // Checks a pending mask against its wallpaper once both are decoded; erases the entry if they do not match.
+  void loadWallpaperMask(const std::string& outputName, LoadedWallpaperMask& loaded);
+  void scheduleWallpaperMaskRetry(const std::string& outputName, LoadedWallpaperMask& loaded);
   void validateWallpaperMask(const std::string& outputName);
+  void checkWallpaperMaskDimensions(
+      const std::string& outputName, LoadedWallpaperMask& loaded, TextureHandle mask, TextureHandle wallpaper
+  );
   void onWallpaperMaskTextureChanged(const std::string& outputName);
   void updateWallpaperMask(DesktopWidgetInstance& instance);
   static void applyWallpaperMask(DesktopWidgetInstance& instance, const std::optional<WallpaperMaskDrawParams>& params);

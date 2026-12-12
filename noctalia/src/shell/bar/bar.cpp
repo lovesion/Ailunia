@@ -951,7 +951,8 @@ namespace {
   }
 
   void layoutBarSections(
-      BarInstance& instance, Renderer& renderer, float barAreaW, float barAreaH, float padding, bool isVertical
+      BarInstance& instance, Renderer& renderer, float barAreaW, float barAreaH, float padding, bool isVertical,
+      Widget::FramePass pass = Widget::FramePass::LayoutOnly
   ) {
     const float slotCross = isVertical ? barAreaW : barAreaH;
 
@@ -965,7 +966,7 @@ namespace {
           tray->setCapsuleCross(capsuleCross);
         }
         if (widget->root() != nullptr) {
-          widget->layout(renderer, barAreaW, barAreaH);
+          widget->prepareFrame(renderer, barAreaW, barAreaH, pass);
         }
       }
     };
@@ -1288,7 +1289,6 @@ namespace {
     }
 
     applyBarWidgetHitTargets(instance.startSection, instance.startSlot, isVertical);
-    applyBarWidgetHitTargets(instance.startSection, instance.startSlot, isVertical);
     applyBarWidgetHitTargets(instance.centerSection, instance.centerSlot, isVertical);
     applyBarWidgetHitTargets(instance.endSection, instance.endSlot, isVertical);
     extendCapsuleHitTargets(instance.startCapsuleRuns, isVertical, instance.barConfig.widgetCapsulePadding);
@@ -1305,6 +1305,9 @@ namespace {
       Node::absolutePosition(instance.hoverUnderlay, underlayX, underlayY);
       auto placeGhostPills = [&](std::vector<std::unique_ptr<Widget>>& widgets) {
         for (auto& widget : widgets) {
+          if (auto* tray = dynamic_cast<TrayWidget*>(widget.get())) {
+            tray->layoutHoverOverlays();
+          }
           Box* box = widget->barHoverBox();
           Node* root = widget->outerNode();
           if (box == nullptr || root == nullptr || widget->barCapsuleShell() != nullptr) {
@@ -1582,10 +1585,15 @@ void Bar::onSecondTick() {
     if (inst->surface == nullptr) {
       continue;
     }
-    if (!minuteChanged && !instanceWantsSecondTicks(*inst)) {
+    if (minuteChanged) {
+      inst->surface->requestUpdate();
       continue;
     }
-    inst->surface->requestUpdate();
+    for (const auto* section : {&inst->startWidgets, &inst->centerWidgets, &inst->endWidgets}) {
+      for (const auto& widget : *section) {
+        if (widget) widget->onSecondTick();
+      }
+    }
   }
 }
 
@@ -2301,6 +2309,8 @@ void Bar::setAttachedPanelGeometry(
   }
 
   instance->attachedPanelGeometry = geometry;
+  // A bar with no shadow has no exclusion to repaint during a panel slide.
+  if (instance->shadow == nullptr) return;
   if (instance->surface != nullptr && instance->surface->width() > 0 && instance->surface->height() > 0) {
     applyBarShadowStyle(
         *instance, m_config->config().shell.shadow, static_cast<float>(instance->surface->width()),
@@ -2752,7 +2762,9 @@ void Bar::attachWidgetsToSections(BarInstance& instance) {
       widget->setAnimationManager(&instance.animations);
       widget->setUpdateCallback([surface = instance.surface.get()] {
         if (surface != nullptr) {
-          surface->requestUpdate();
+          // The widget owns its pending flag. A simultaneous surface-wide
+          // layout or full refresh still takes precedence at prepareFrame.
+          surface->requestUpdateOnly();
         }
       });
       widget->setRedrawCallback([surface = instance.surface.get()] {
@@ -3043,6 +3055,9 @@ void Bar::attachWidgetsToSections(BarInstance& instance) {
   attach(instance.startWidgets, instance.startCapsuleRuns, instance.startSection);
   attach(instance.centerWidgets, instance.centerCapsuleRuns, instance.centerSection);
   attach(instance.endWidgets, instance.endCapsuleRuns, instance.endSection);
+  // New outputs and replacement widgets must seed their own timers and
+  // model state, even if no sibling changes before the next minute tick.
+  if (instance.surface != nullptr) instance.surface->requestUpdate();
 }
 
 void Bar::updateWidgetHoverHighlight(BarInstance& instance, InputArea* hoveredArea) {
@@ -3718,61 +3733,13 @@ void Bar::buildScene(BarInstance& instance, std::uint32_t width, std::uint32_t h
   syncBarSurfaceChrome(instance);
 }
 
-void Bar::updateWidgets(BarInstance& instance) {
-  if (m_renderContext == nullptr || instance.surface == nullptr) {
-    return;
-  }
-  Renderer& renderer = instance.surface->renderTarget().renderer();
-
-  const auto w = static_cast<float>(instance.surface->width());
-  const auto h = static_cast<float>(instance.surface->height());
-  const auto padding = static_cast<float>(instance.barConfig.padding);
-  const bool isVertical = (instance.barConfig.position == "left" || instance.barConfig.position == "right");
-  const auto& shadowConfig = m_config->config().shell.shadow;
-  const float innerSurfaceExtension = barInnerSurfaceExtension(instance.barConfig, shadowConfig, w, h);
-  const auto barVisual = computeBarVisualGeometry(instance.barConfig, shadowConfig, w, h, innerSurfaceExtension);
-  const float barAreaW = barVisual.width;
-  const float barAreaH = barVisual.height;
-
-  auto updateSection = [&](std::vector<std::unique_ptr<Widget>>& widgets) {
-    for (auto& widget : widgets) {
-      if (widget->root() == nullptr) {
-        continue;
-      }
-      widget->update(renderer);
-      widget->layout(renderer, barAreaW, barAreaH);
-    }
-  };
-
-  updateSection(instance.startWidgets);
-  updateSection(instance.centerWidgets);
-  updateSection(instance.endWidgets);
-  layoutBarSections(instance, renderer, barAreaW, barAreaH, padding, isVertical);
-  if (instance.pointerInside) {
-    instance.inputDispatcher.syncPointerHover();
-  }
-  if (instance.barConfig.deadZone.clickThrough) {
-    syncBarAutoHideInputRegion(instance);
-  }
-}
-
 void Bar::prepareFrame(BarInstance& instance, bool needsUpdate, bool needsLayout) {
-  if (m_renderContext == nullptr || instance.surface == nullptr) {
+  if (m_renderContext == nullptr || instance.surface == nullptr || (!needsUpdate && !needsLayout)) {
     return;
   }
 
   m_renderContext->makeCurrent(instance.surface->renderTarget());
   Renderer& renderer = instance.surface->renderTarget().renderer();
-
-  if (needsUpdate) {
-    UiPhaseScope updatePhase(UiPhase::Update);
-    updateWidgets(instance);
-    return;
-  }
-
-  if (!needsLayout) {
-    return;
-  }
 
   const auto w = static_cast<float>(instance.surface->width());
   const auto h = static_cast<float>(instance.surface->height());
@@ -3785,17 +3752,12 @@ void Bar::prepareFrame(BarInstance& instance, bool needsUpdate, bool needsLayout
   const float barAreaH = barVisual.height;
 
   {
-    UiPhaseScope layoutPhase(UiPhase::Layout);
-    for (auto& widget : instance.startWidgets) {
-      widget->layout(renderer, barAreaW, barAreaH);
-    }
-    for (auto& widget : instance.centerWidgets) {
-      widget->layout(renderer, barAreaW, barAreaH);
-    }
-    for (auto& widget : instance.endWidgets) {
-      widget->layout(renderer, barAreaW, barAreaH);
-    }
-    layoutBarSections(instance, renderer, barAreaW, barAreaH, padding, isVertical);
+    // Local changes still reposition the three sections together. Only the
+    // individual widget update/measure pass is selective.
+    UiPhaseScope phase(needsUpdate ? UiPhase::Update : UiPhase::Layout);
+    auto pass = Widget::FramePass::LayoutOnly;
+    if (needsUpdate) pass = needsLayout ? Widget::FramePass::All : Widget::FramePass::Requested;
+    layoutBarSections(instance, renderer, barAreaW, barAreaH, padding, isVertical, pass);
   }
   // Content that moved or resized under a resting pointer gets its enter/leave now, not on the
   // next pointer motion.

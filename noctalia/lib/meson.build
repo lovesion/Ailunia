@@ -110,6 +110,7 @@ endforeach
 _noctalia_ui_sources = files(
   'core/application_identity.cpp',
   'core/deferred_call.cpp',
+  'core/demand_queue.cpp',
   'core/files/file_watcher.cpp',
   'core/files/resource_paths.cpp',
   'core/inotify/inotify.cpp',

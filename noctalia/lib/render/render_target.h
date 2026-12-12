@@ -96,6 +96,10 @@ public:
   std::uint32_t bufferHeight() const noexcept { return m_bufferHeight; }
   std::uint32_t logicalWidth() const noexcept { return m_logicalWidth; }
   std::uint32_t logicalHeight() const noexcept { return m_logicalHeight; }
+  // Opt in only for surfaces whose last presentation can stand alone
+  // between infrequent redraws. Interactive surfaces keep their swapchains.
+  void setReleaseSwapchainWhenIdle(bool allow) noexcept { m_releaseSwapchainWhenIdle = allow; }
+  bool releaseSwapchainWhenIdle() const noexcept { return m_releaseSwapchainWhenIdle; }
   bool isReady() const noexcept;
   RenderSurfaceTarget* surfaceTarget() noexcept { return m_surfaceTarget.get(); }
   const RenderSurfaceTarget* surfaceTarget() const noexcept { return m_surfaceTarget.get(); }
@@ -146,6 +150,7 @@ private:
   std::function<void()> m_presentFailed;
   ScaledRenderer m_renderer;
   float m_contentScale = 1.0F;
+  bool m_releaseSwapchainWhenIdle = false;
   std::optional<float> m_textScale;
   std::uint64_t m_textScaleGeneration = 0;
   std::uint32_t m_bufferWidth = 0;

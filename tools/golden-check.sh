@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Golden-image gate: static bar at 1x/1.5x and the lockscreen.
+# Compare fixed desktop scenes. Keep historical captures separate from
+# the five cases with independently verified GLES references.
 # Usage: tools/golden-check.sh [--update]
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -8,6 +9,10 @@ update=0
 checked=0
 if [ "${1:-}" = "--update" ]; then
   update=1
+fi
+if [ "${AILUNIA_GOLDEN_LEGACY:-0}" = 1 ] && [ "$update" = 1 ]; then
+  echo "golden: legacy comparisons are read-only" >&2
+  exit 1
 fi
 
 bin=${NOCTALIA_BIN:-$root/noctalia/build-rel/ailunia}
@@ -74,8 +79,21 @@ check() {
 
   local -a capture=("$root/tools/zui-app-check.sh")
   case "$name" in
+    control-center|desktop-editor|plugin-wallpaper-mask|lockscreen|lockscreen-transition)
+      if [ "${AILUNIA_GOLDEN_LEGACY:-0}" != 1 ]; then
+        baseline="$root/tests/golden/gles/$name.png"
+        if [ "$update" = 1 ]; then
+          env_args+=("AILUNIA_RENDERER=gles")
+        fi
+      fi
+      ;;
+  esac
+  case "$name" in
     launcher|control-center|clipboard|plugin-layer|plugin-desktop-widget)
       env_args+=("AILUNIA_GOLDEN_FIXTURE=1" "LC_ALL=zh_CN.UTF-8" "LANGUAGE=zh_CN")
+      ;;
+    desktop-editor|plugin-wallpaper-mask|lockscreen|lockscreen-transition)
+      env_args+=("LC_ALL=zh_CN.UTF-8" "LANGUAGE=zh_CN")
       ;;
   esac
   case "$name" in

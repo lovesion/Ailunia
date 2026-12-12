@@ -101,7 +101,9 @@ if jemalloc_option.enabled() and not is_glibc
   error('jemalloc support requires glibc')
 endif
 
-if is_glibc
+# With the Vulkan backend, keep glibc's heap unless the builder explicitly
+# selects jemalloc. A GLES-only build keeps its existing auto-detection.
+if is_glibc and (not get_option('zui') or not jemalloc_option.auto())
   jemalloc_dep = dependency('jemalloc', required: jemalloc_option)
   if jemalloc_dep.found()
     jemalloc_deps += [jemalloc_dep]
@@ -119,21 +121,33 @@ sndfile_dep = dependency('sndfile', required: true)
 # M0 only proves the ABI boundary and the build plumbing; the RenderBackend
 # replacement starts at M1. Disable with -Dzui=false to build stock noctalia.
 zui_deps = []
+if get_option('cpu_renderer') and not get_option('zui')
+  error('cpu_renderer uses the zui command stream and requires -Dzui=true')
+endif
 if get_option('zui')
-  zig = find_program('zig', required: true)
   _ailunia_root = join_paths(meson.project_source_root(), '..')
-  _zui_builder = find_program(join_paths(_ailunia_root, 'zui-shim', 'build-for-meson.sh'))
-  zui_static = custom_target(
-    'ailunia_zui',
-    output: 'libailunia_zui.a',
-    command: [_zui_builder, _ailunia_root, '@OUTPUT@'],
-    build_always_stale: true,
-  )
   configure_file(
     input: join_paths(_ailunia_root, 'zui-shim', 'include', 'ailunia_zui.h'),
     output: 'ailunia_zui.h',
     copy: true,
   )
+  if get_option('cpu_renderer')
+    add_project_arguments('-DAILUNIA_CPU_RENDERER=1', language: 'cpp')
+    _cpu_dir = _ailunia_root / 'experiments' / 'rendering' / 'cpu'
+    zui_static = static_library('ailunia_zui', _cpu_dir / 'soft7.cpp',
+      include_directories: include_directories('.'),
+      dependencies: [cairo_dep, wayland_client_dep],
+    )
+  else
+    zig = find_program('zig', required: true)
+    _zui_builder = find_program(join_paths(_ailunia_root, 'zui-shim', 'build-for-meson.sh'))
+    zui_static = custom_target(
+      'ailunia_zui',
+      output: 'libailunia_zui.a',
+      command: [_zui_builder, _ailunia_root, '@OUTPUT@'],
+      build_always_stale: true,
+    )
+  endif
   zui_deps = [declare_dependency(
     link_with: zui_static,
     compile_args: ['-DNOCTALIA_HAVE_ZUI=1'],
@@ -999,6 +1013,7 @@ _noctalia_sources = files(
   'src/shell/wayland/background_effect_globals.cpp',
   'src/shell/wayland/layer_shell.cpp',
   'src/shell/wayland/layer_surface.cpp',
+  'src/shell/wayland/static_layer_buffer.cpp',
   'src/shell/wayland/output_probe.cpp',
   'src/theme/checksum.cpp',
   'src/theme/scheme.cpp',
@@ -1127,8 +1142,26 @@ noctalia_core_dep = declare_dependency(
   sources: _protocol_headers,
 )
 
+# Keep dispatch, timer and polling code on neighbouring pages. Probe the
+# actual linker script option so other linkers keep their default layout.
+_shell_link_args = []
+_shell_link_depends = []
+if get_option('buildtype') == 'release' and not sanitize and cpp.get_linker_id() == 'ld.bfd'
+  _idle_sections = 'src/app/idle-sections.ld'
+  if get_option('cpu_renderer')
+    _idle_sections = '../experiments/rendering/cpu/idle.ld'
+  endif
+  _idle_order = '-Wl,--section-ordering-file=' + (meson.current_source_dir() / _idle_sections)
+  if cpp.has_link_argument(_idle_order)
+    _shell_link_args += [_idle_order]
+    _shell_link_depends += files(_idle_sections)
+  endif
+endif
+
 noctalia_exe = executable('ailunia',
   sources: files('src/main.cpp') + _protocol_headers,
+  link_args: _shell_link_args,
+  link_depends: _shell_link_depends,
   dependencies: _noctalia_dependencies + [noctalia_ui_codecs_dep],
   include_directories: _noctalia_inc,
   cpp_args: _noctalia_cpp_args,
@@ -1137,6 +1170,15 @@ noctalia_exe = executable('ailunia',
     noctalia_ui_lib.extract_all_objects(recursive: false),
     noctalia_ui_codecs_lib.extract_all_objects(recursive: false),
   ],
+  install: true,
+)
+
+# Hotkeys should not have to load the daemon's graphics, audio, scripting
+# and desktop stack. Reuse the same compiled CLI and wire protocol objects.
+ailunia_ctl = executable('ailuniactl',
+  sources: files('src/ipc/ctl_main.cpp'),
+  include_directories: include_directories('src'),
+  objects: noctalia_core_lib.extract_objects('src/ipc/cli.cpp', 'src/ipc/ipc_client.cpp', 'src/cli/help.cpp'),
   install: true,
 )
 
@@ -1281,15 +1323,29 @@ if build_tests
     _ui_test_names += ['zui_texture_keys']
     zui_commands_test = executable('zui_commands_test',
       'tests/zui_commands_test.cpp',
-      dependencies: _ui_test_dep,
+      dependencies: [noctalia_core_dep, _test_identity_dep],
       override_options: ['b_ndebug=false'],
       link_args: ['-Wl,--wrap=wl_proxy_get_display,--wrap=ailunia_zui_create,--wrap=ailunia_zui_destroy',
+                  '-Wl,--wrap=ailunia_zui_atlas_generation',
+                  '-Wl,--wrap=ailunia_zui_uses_lavapipe',
                   '-Wl,--wrap=wl_proxy_get_version,--wrap=wl_proxy_marshal_flags',
                   '-Wl,--wrap=wl_proxy_add_listener,--wrap=wl_proxy_destroy',
-                  '-Wl,--wrap=ailunia_zui_submit,--wrap=ailunia_zui_now_ns',
+                  '-Wl,--wrap=ailunia_zui_submit,--wrap=ailunia_zui_now_ns,--wrap=ailunia_zui_set_idle_release',
+                  '-Wl,--wrap=ailunia_zui_picture,--wrap=ailunia_zui_picture_present,--wrap=ailunia_zui_picture_drop',
+                  '-Wl,--wrap=ailunia_zui_picture_exact',
+                  '-Wl,--wrap=ailunia_zui_picture_repeat',
                   '-Wl,--wrap=ailunia_zui_glyph_page,--wrap=ailunia_zui_glyph_update'],
     )
     test('zui_commands', zui_commands_test)
+    if get_option('cpu_renderer')
+      cpu_blur_test = executable('cpu_blur_test', _cpu_dir / 'blur_test.cpp',
+        include_directories: include_directories('.'), dependencies: [cairo_dep])
+      test('cpu_blur', cpu_blur_test)
+      # A dedicated, otherwise empty compositor is required for this test.
+      executable('cpu_lifecycle', _cpu_dir / 'lifecycle.cpp',
+        dependencies: [noctalia_core_dep, _test_identity_dep],
+        override_options: ['b_ndebug=false'])
+    endif
   endif
 
   _cpp_test_names = [
@@ -1301,6 +1357,7 @@ if build_tests
     'audio_glyphs',
     'audio_media_class',
     'audio_route_selection',
+    'bar_widget_updates',
     'battery_health',
     'battery_hook_state',
     'battery_warning_threshold',
@@ -1354,6 +1411,7 @@ if build_tests
     'firefox_theme_manifest',
     'fixed_palette_json',
     'font_family_catalog',
+    'glyph_registry',
     'google_client_calendar_list',
     'google_client_reminders',
     'greeter_appearance_sync',
@@ -1375,6 +1433,8 @@ if build_tests
     'location_service',
     'lockscreen_session_actions',
     'math_provider',
+    'demand_queue',
+    'memory_trim',
     'monitor_selector',
     'network_display',
     'network_manager_security',
@@ -1412,6 +1472,7 @@ if build_tests
     'plugin_source_paths',
     'pixel_stream_client',
     'scheme',
+    'screen_corner_mask',
     'screenshot_region_badge',
     'screenshot_ipc_request',
     'screenshot_backdrop',
@@ -1525,6 +1586,14 @@ if build_tests
     override_options: ['b_ndebug=false'],
   )
   test('brightness_service', brightness_service_exe, timeout: 60)
+
+  sound_player_test = executable('sound_player_test',
+    'tests/sound_player_test.cpp',
+    dependencies: noctalia_core_dep,
+    link_args: ['-Wl,--wrap=pw_thread_loop_new'],
+    override_options: ['b_ndebug=false'],
+  )
+  test('sound_player', sound_player_test)
 
   upower_integration_exe = executable('upower_charge_limit_integration_test',
     sources: files('tests/upower_charge_limit_integration_test.cpp'),
@@ -1674,6 +1743,15 @@ if build_tests
       dbus_run_session,
       args: ['--', notification_reply_integration_exe.full_path()],
       depends: notification_reply_integration_exe,
+    )
+  endif
+
+  ipc_cli_python = find_program('python3', required: false)
+  if ipc_cli_python.found()
+    test('ipc_cli', ipc_cli_python,
+      args: [files('tests/ipc_cli_test.py'), noctalia_exe.full_path(), ailunia_ctl.full_path()],
+      depends: [noctalia_exe, ailunia_ctl],
+      workdir: meson.project_source_root(),
     )
   endif
 

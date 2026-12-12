@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string_view>
 
 class DesktopWidgetsEditor;
 class DesktopWidgetsHost;
@@ -82,7 +83,7 @@ private:
   void applyVisibility();
   void handleConfigReload();
   void normalizeSnapshot();
-  void syncWallpaperMasks();
+  void syncWallpaperMasks(std::string_view publishedOutput = {});
   void pruneWallpaperMasks();
   bool runtimeWantsVisible() const noexcept;
 

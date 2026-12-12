@@ -32,7 +32,7 @@ void BackdropSurface::onConfigure(std::uint32_t width, std::uint32_t height) {
   m_bufW = bw;
   m_bufH = bh;
 
-  m_wallpaperRenderer.resize(bw, bh, width, height);
+  m_wallpaperRenderer.resize(bw, bh, width, height, effectiveBufferScale());
   m_contentDirty = true;
 
   Surface::onConfigure(width, height);
@@ -69,7 +69,7 @@ void BackdropSurface::render() {
   m_contentDirty = false;
 
   requestFrame();
-  m_wallpaperRenderer.presentTexture(target->colorTexture());
+  m_wallpaperRenderer.presentFramebuffer(*target);
 }
 
 void BackdropSurface::setBlurIntensity(float v) noexcept {
@@ -98,9 +98,11 @@ void BackdropSurface::setTintColor(float r, float g, float b) noexcept {
   m_contentDirty = true;
 }
 
-void BackdropSurface::setWallpaperState(TextureId tex, float imgW, float imgH, WallpaperFillMode fillMode) {
+void BackdropSurface::setWallpaperState(
+    TextureId tex, float imgW, float imgH, WallpaperFillMode fillMode, const WallpaperSpanParams& span
+) {
   m_wallpaperRenderer.setTransitionState(
-      tex, {}, imgW, imgH, 0.0F, 0.0F, 0.0F, WallpaperTransition::Fade, fillMode, TransitionParams{}
+      tex, {}, imgW, imgH, 0.0F, 0.0F, 0.0F, WallpaperTransition::Fade, fillMode, TransitionParams{}, span
   );
   m_contentDirty = true;
 }

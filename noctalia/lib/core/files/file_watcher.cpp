@@ -24,27 +24,16 @@ FileWatcher::watch(const std::filesystem::path& filePath, Callback callback, Wat
     return 0;
   }
 
-  auto dir = filePath.parent_path().string();
-  auto filename = filePath.filename().string();
-
-  int wd;
-  auto it = m_dirToWd.find(dir);
-  if (it != m_dirToWd.end()) {
-    wd = it->second;
-    m_dirWdRefCount[wd]++;
-  } else {
-    auto maybe_wd = m_inotify.watch(dir.c_str(), IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO);
-    if (!maybe_wd.has_value()) {
-      kLog.warn("failed to watch directory '{}'", dir);
-      return 0;
-    }
-    wd = maybe_wd.value();
-    m_dirToWd[dir] = wd;
-    m_dirWdRefCount[wd] = 1;
+  // inotify coalesces aliases of the same directory. A rename can put a
+  // different directory at a path still watched by another subscriber.
+  const auto wd = m_inotify.watch(filePath.parent_path(), IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO);
+  if (!wd) {
+    return 0;
   }
+  ++m_dirWdRefCount[*wd];
 
   auto id = m_nextId++;
-  m_watches[id] = {std::move(filename), std::move(callback), wd, trigger};
+  m_watches[id] = {filePath.filename().string(), std::move(callback), *wd, trigger};
   kLog.debug("watching '{}' (id {})", filePath.string(), id);
   return id;
 }
@@ -63,7 +52,6 @@ void FileWatcher::unwatch(WatchId id) {
   if (refIt != m_dirWdRefCount.end() && --refIt->second <= 0) {
     m_inotify.unwatch(wd);
     m_dirWdRefCount.erase(refIt);
-    std::erase_if(m_dirToWd, [wd](const auto& pair) { return pair.second == wd; });
   }
 }
 

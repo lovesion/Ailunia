@@ -61,6 +61,9 @@ namespace scripting {
 
     void start(std::string chunkName, std::string source, ScriptSnapshot snapshot);
     void reload(std::string chunkName, std::string source, ScriptSnapshot snapshot);
+    // Check the entry and its successfully loaded dependencies after a directory swap.
+    bool sourcesMatch(std::string_view source) const;
+    bool modulesMatch() const;
     [[nodiscard]] bool enqueueUpdate(ScriptSnapshot snapshot);
     [[nodiscard]] bool enqueueCall(std::string functionName, ScriptSnapshot snapshot);
     // Calls a global with an arbitrary argument list. Each ScriptArg arrives in
@@ -92,9 +95,11 @@ namespace scripting {
     // before consuming a capture_keys chord, so declaring one without a handler does not
     // silently swallow the key.
     bool hasOnKey() const;
-    // True once the script has loaded without a global update(), so a periodic tick would be a
-    // no-op. False before the first load completes.
+    // True only while idle with no global update(). A pending callback can
+    // install one before the next tick, including after a failed worker start.
     bool loadedWithoutUpdate() const;
+    // Opt in only while a view is hidden. The worker retains the live VM.
+    void setIdleCollectionEnabled(bool enabled);
     bool unhealthy() const;
 
   private:

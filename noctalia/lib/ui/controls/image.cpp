@@ -151,7 +151,15 @@ void Image::applyStyleRadius() {
   markPaintDirty();
 }
 
-void Image::setScrim(const ImageScrim& scrim) { m_image->setScrim(scrim); }
+void Image::setScrim(const ImageScrim& scrim) {
+  m_paletteScrim = nullptr;
+  m_image->setScrim(scrim);
+}
+
+void Image::setPaletteScrim(PaletteScrim provider) {
+  m_paletteScrim = provider;
+  m_image->setScrim(provider ? provider() : ImageScrim{});
+}
 
 void Image::setBorder(const ColorSpec& color, float width) {
   m_border = color;
@@ -537,6 +545,9 @@ void Image::doInvalidateGpuResources(Renderer& renderer) {
 }
 
 void Image::applyPalette() {
+  if (m_paletteScrim) {
+    m_image->setScrim(m_paletteScrim());
+  }
   m_image->setBorder(resolveColorSpec(m_border), m_borderWidth);
 
   if (m_appIconColorizeTint.has_value()) {

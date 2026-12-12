@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -120,8 +121,7 @@ namespace ui {
   private:
     struct Slot;
 
-    bool
-    syncChildren(Node& parent, std::vector<Slot>& slots, const std::vector<UiTreeNode>& desired, Renderer& renderer);
+    bool syncChildren(Node& parent, std::vector<Slot>& slots, std::span<const UiTreeNode> desired, Renderer& renderer);
     void applyProps(Slot& slot, const UiTreeNode& desired, Renderer& renderer);
     // Text props shared by ui.label and ui.fillLabel (everything but maxLines).
     void applyLabelProps(Label& label, const UiTreeNode& desired);

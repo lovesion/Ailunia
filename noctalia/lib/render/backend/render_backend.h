@@ -17,6 +17,7 @@
 class GlSharedContext;
 class RenderTarget;
 class TextureManager;
+struct CustomDrawContext;
 struct wl_surface;
 
 class RenderFramebuffer {
@@ -25,6 +26,8 @@ public:
 
   virtual bool valid() const noexcept = 0;
   virtual TextureId colorTexture() const noexcept = 0;
+  // Does sampling colorTexture() as an image reverse the target's Y axis?
+  virtual bool colorTextureYInverted() const noexcept = 0;
   virtual std::uint32_t width() const noexcept = 0;
   virtual std::uint32_t height() const noexcept = 0;
   virtual void abandon() noexcept = 0;
@@ -50,6 +53,9 @@ enum class RenderImageFitMode : std::uint8_t {
   Stretch,
   Cover,
   Contain,
+  // The generic wallpaper and erase paths pass the logical tile size in
+  // textureWidth/Height. The native GLES wallpaper program uses GL_REPEAT.
+  Repeat,
 };
 
 struct RenderImageDraw {
@@ -147,16 +153,16 @@ public:
   // wallpaper masks; backends without a native erase fall back to drawImage.
   virtual void drawEraseImage(const RenderImageDraw& draw) { drawImage(draw); }
   virtual void drawGlyph(const RenderGlyphDraw& draw) = 0;
+  virtual void drawRing(const CustomDrawContext& context, const RingStyle& style) = 0;
   virtual void drawSpinner(
       float surfaceWidth, float surfaceHeight, float width, float height, const SpinnerStyle& style,
       const Mat3& transform
   ) = 0;
   virtual void drawFullscreenTexture(TextureId texture, bool flipY) = 0;
   virtual void drawFullscreenTint(Color color) = 0;
-  virtual void drawFramebufferBlur(
-      TextureId sourceTexture, std::uint32_t width, std::uint32_t height, float directionX, float directionY,
-      float radius
-  ) = 0;
+  // Blur the current target in place. Radius is in framebuffer pixels and
+  // each round covers both axes. The backend owns any intermediate storage.
+  virtual bool blurFramebuffer(const RenderFramebuffer& target, float radius, int rounds) = 0;
 
   virtual TextureManager& textureManager() = 0;
 

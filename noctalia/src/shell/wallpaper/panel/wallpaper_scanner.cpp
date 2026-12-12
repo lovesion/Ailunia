@@ -115,18 +115,10 @@ WallpaperScanner::WallpaperScanner() {
   if (m_eventFd < 0) {
     kLog.warn("failed to create eventfd; wallpaper scans will not wake the loop");
   }
-  m_worker = std::thread([this] { workerLoop(); });
 }
 
 WallpaperScanner::~WallpaperScanner() {
-  {
-    std::scoped_lock lock(m_queueMutex);
-    m_shutdown.store(true);
-  }
-  m_queueCv.notify_all();
-  if (m_worker.joinable()) {
-    m_worker.join();
-  }
+  m_scans.stop();
   if (m_eventFd >= 0) {
     ::close(m_eventFd);
     m_eventFd = -1;
@@ -160,11 +152,15 @@ bool WallpaperScanner::requestScan(const std::filesystem::path& dir, bool flatte
     return false; // already queued/in flight
   }
 
-  {
-    std::scoped_lock lock(m_queueMutex);
-    m_jobQueue.push_back(Job{.dir = key.dir, .flatten = flatten, .dirMtime = mtime});
-  }
-  m_queueCv.notify_one();
+  m_scans.post([this, key = std::move(key), mtime] {
+    auto result = scanDirectory(key.dir, key.flatten, mtime);
+    kLog.debug("scanned {} ({}): {} entries", result.dir, result.flatten ? "flat" : "shallow", result.entries.size());
+    {
+      std::scoped_lock lock(m_resultMutex);
+      m_results.push_back(std::move(result));
+    }
+    signalMain();
+  });
   return false;
 }
 
@@ -227,28 +223,5 @@ void WallpaperScanner::signalMain() {
   const ssize_t written = ::write(m_eventFd, &one, sizeof(one));
   if (written < 0 && errno != EAGAIN) {
     kLog.warn("failed to signal wallpaper scan eventfd: errno={}", errno);
-  }
-}
-
-void WallpaperScanner::workerLoop() {
-  while (true) {
-    Job job;
-    {
-      std::unique_lock<std::mutex> lock(m_queueMutex);
-      m_queueCv.wait(lock, [this] { return m_shutdown.load() || !m_jobQueue.empty(); });
-      if (m_shutdown.load()) {
-        return;
-      }
-      job = std::move(m_jobQueue.front());
-      m_jobQueue.pop_front();
-    }
-
-    WallpaperScanResult result = scanDirectory(job.dir, job.flatten, job.dirMtime);
-    kLog.debug("scanned {} ({}): {} entries", result.dir, result.flatten ? "flat" : "shallow", result.entries.size());
-    {
-      std::scoped_lock lock(m_resultMutex);
-      m_results.push_back(std::move(result));
-    }
-    signalMain();
   }
 }

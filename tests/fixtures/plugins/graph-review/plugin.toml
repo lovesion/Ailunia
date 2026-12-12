@@ -1,0 +1,18 @@
+id = "local/graph-review"
+name = "Graph regression"
+plugin_api = 55
+version = "1.0.0"
+author = "local"
+license = "MIT"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 832
+height = 188
+
+[[panel]]
+id = "tall"
+entry = "tall.luau"
+width = 824
+height = 678

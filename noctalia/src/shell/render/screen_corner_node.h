@@ -4,6 +4,15 @@
 #include "render/scene/custom_draw_node.h"
 #include "shell/render/shell_render_styles.h"
 
+#include <cstdint>
+#include <span>
+
+// Paint the shell's black screen-corner mask into native ARGB8888 pixels.
+void paintScreenCornerMask(
+    std::span<std::uint32_t> pixels, std::uint32_t stride, std::uint32_t width, std::uint32_t height, float scale,
+    ScreenCornerPosition position
+);
+
 class ScreenCornerNode : public CustomDrawNode {
 public:
   const ScreenCornerStyle& style() const noexcept { return m_style; }

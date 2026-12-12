@@ -1,10 +1,13 @@
 #include "config/config_service.h"
 #include "config/toml.h"
 #include "core/deferred_call.h"
+#include "lua.h"
+#include "scripting/luau_host.h"
 #include "scripting/plugin_manager.h"
 #include "scripting/plugin_registry.h"
 #include "scripting/plugin_script_watcher.h"
 #include "scripting/plugin_service_host.h"
+#include "scripting/plugin_source_paths.h"
 #include "scripting/plugin_state_store.h"
 #include "scripting/script_api_context.h"
 #include "scripting/script_runtime.h"
@@ -19,6 +22,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <semaphore>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -73,6 +77,96 @@ namespace {
 
 int main() {
   scripting::ScriptApiContext api;
+
+  {
+    LuauHost host(api, "test/paused:panel");
+    host.collectAfterLoad();
+    auto* vm = host.state();
+    lua_gc(vm, LUA_GCSTOP, 0);
+    lua_createtable(vm, 32768, 0);
+    lua_pop(vm, 1);
+    const auto high = lua_totalbytes(vm, -1);
+    host.collectWhenIdle();
+    TEST_CHECK(!lua_gc(vm, LUA_GCISRUNNING, 0) && lua_totalbytes(vm, -1) == high);
+    lua_gc(vm, LUA_GCRESTART, 0);
+    host.collectWhenIdle();
+    TEST_CHECK(lua_totalbytes(vm, -1) < high);
+    lua_createtable(vm, 32768, 0);
+    lua_pop(vm, 1);
+    const auto again = lua_totalbytes(vm, -1);
+    host.collectWhenIdle();
+    TEST_CHECK(lua_totalbytes(vm, -1) == again);
+  }
+
+  {
+    // The view has no onClose handler. Its update callback also remains
+    // absent, so an idle check must not depend on either function running.
+    scripting::ScriptRuntime runtime("test/retained:panel", {}, api, {});
+    const auto idle = [&] { return runtime.loadedWithoutUpdate(); };
+    const auto bytes = [] {
+      for (const auto& entry : LuauHost::memorySnapshot()) {
+        if (entry.runtimeName == "test/retained:panel") return entry.bytes;
+      }
+      return std::size_t{0};
+    };
+    runtime.start(
+        "=retained",
+        R"(
+          local saved = { n = 0 }
+          local cache = setmetatable({}, { __mode = "v" })
+          function populate()
+            saved.n += 1
+            cache.data = table.create(32768, saved.n)
+          end
+          function onOpen()
+            if saved.n == 1 and cache.data == nil then noctalia.state.set("retained", true) end
+          end
+        )",
+        {}
+    );
+    TEST_CHECK(drainUntil(idle));
+    const auto before = bytes();
+    TEST_CHECK(before > 0 && runtime.enqueueCall("populate", {}));
+    TEST_CHECK(drainUntil(idle));
+    const auto open = bytes();
+    TEST_CHECK(open > before + 128 * 1024);
+    runtime.setIdleCollectionEnabled(true);
+    TEST_CHECK(runtime.enqueueCall("onClose", {}));
+    TEST_CHECK(drainUntil(idle));
+    TEST_CHECK(bytes() > 0 && bytes() + 128 * 1024 < open);
+    runtime.setIdleCollectionEnabled(false);
+    TEST_CHECK(runtime.enqueueCall("onOpen", {}));
+    TEST_CHECK(waitForState("test/retained", "retained"));
+  }
+
+  {
+    // A late host replays the same data. Replacing the worker's handlers
+    // and tree must not mutate a snapshot held by a different output.
+    scripting::ScriptRuntime runtime("test/tree:panel", {}, api, {});
+    ui::UiTree first, second;
+    const auto a = runtime.subscribe([&](scripting::ScriptResult result) {
+      if (result.patch.uiTree) first = result.patch.uiTree;
+    });
+    runtime.start(
+        "=tree",
+        "panel.render(ui.label({text = 'first'}))\n"
+        "function replace() panel.render(ui.label({text = 'next'})) end\n",
+        {}
+    );
+    TEST_CHECK(drainUntil([&] { return first != nullptr; }));
+    const auto original = first;
+    const auto b = runtime.subscribe([&](scripting::ScriptResult result) {
+      if (result.patch.uiTree) second = result.patch.uiTree;
+    });
+    TEST_CHECK(drainUntil([&] { return second != nullptr; }));
+    TEST_CHECK(second == original);
+    TEST_CHECK(runtime.enqueueCall("replace", {}));
+    TEST_CHECK(drainUntil([&] { return first != original && first == second; }));
+    TEST_CHECK(std::get<std::string>(original->props.at("text")) == "first");
+    TEST_CHECK(std::get<std::string>(second->props.at("text")) == "next");
+    runtime.unsubscribe(a);
+    runtime.unsubscribe(b);
+  }
 
   {
     scripting::ScriptRuntime runtime("test/enable:service", {}, api, {});
@@ -184,6 +278,186 @@ int main() {
   }
 
   {
+    // The store snapshots callbacks before dispatch. Replace the VM from
+    // the first watcher while a callback from the old VM is still in flight.
+    auto& store = scripting::PluginStateStore::instance();
+    constexpr std::uint64_t watcherToken = 0;
+    scripting::ScriptRuntime runtime("test/reload-watch:panel", {}, api, {});
+    const std::string script =
+        "noctalia.state.watch('input', function(value)\n"
+        "  noctalia.state.set('saw-' .. value, true)\n"
+        "end)\n";
+    store.watch("test/reload-watch", "input", watcherToken, [&](const std::string&) {
+      runtime.reload("=new-watch", script + "noctalia.state.set('ready-new', true)\n", {});
+      TEST_CHECK(waitForState("test/reload-watch", "ready-new"));
+    });
+    runtime.start("=old-watch", script + "noctalia.state.set('ready-old', true)\n", {});
+    TEST_CHECK(waitForState("test/reload-watch", "ready-old"));
+    store.set("test/reload-watch", "input", R"("old")");
+    store.removeWatchers(watcherToken);
+    store.set("test/reload-watch", "input", R"("fresh")");
+    TEST_CHECK(waitForState("test/reload-watch", "saw-fresh"));
+    TEST_CHECK(!store.get("test/reload-watch", "saw-old"));
+    runtime.stop();
+    store.set("test/reload-watch", "input", R"("stopped")");
+    TEST_CHECK(!store.get("test/reload-watch", "saw-stopped"));
+  }
+
+  {
+    // Pause the sole drain inside a state notification. It cannot consume
+    // any of the 64 ordinary calls until the main thread releases it.
+    auto& store = scripting::PluginStateStore::instance();
+    constexpr std::uint64_t watcherToken = 0;
+    std::binary_semaphore entered(0), resume(0);
+    scripting::ScriptApiContext queueApi;
+    queueApi.setConfigSnapshot(std::make_shared<const toml::table>(toml::parse("[shell]\noffline_mode = true")));
+    scripting::ScriptRuntime runtime("test/full-queue:service", {}, queueApi, {});
+    store.watch("test/full-queue", "gate", watcherToken, [&](const std::string&) {
+      entered.release();
+      resume.acquire();
+    });
+    runtime.start(
+        "=old",
+        "noctalia.setUpdateInterval(60000)\n"
+        "local calls, ticks = 0, 0\n"
+        "function hold() noctalia.state.set('gate', calls) end\n"
+        "function count()\n"
+        "  calls += 1\n"
+        "  if calls == 64 then noctalia.state.set('room', true) end\n"
+        "end\n"
+        "function update() ticks += 1 end\n"
+        "function fence() noctalia.state.set('ticks', ticks) end\n"
+        "function onExit(signal, reason)\n"
+        "  noctalia.state.set('exit', string.format('%d:%s:%d', signal, reason, calls))\n"
+        "end\n",
+        {}
+    );
+    const auto withFullQueue = [&](auto attempt) {
+      TEST_CHECK(runtime.enqueueCall("hold", {}));
+      const bool held = entered.try_acquire_for(std::chrono::seconds(2));
+      int accepted = 0;
+      for (int i = 0; i < 64; ++i) {
+        if (runtime.enqueueCall("count", {})) ++accepted;
+      }
+      const bool overflow = runtime.enqueueCall("count", {});
+      const bool result = attempt();
+      resume.release();
+      TEST_CHECK(held && accepted == 64 && !overflow);
+      return result;
+    };
+
+    // A rejected update consumes no interval. The load and the immediate
+    // retry must both run before the fence, even with a minute-long interval.
+    TEST_CHECK(!withFullQueue([&] { return runtime.enqueueUpdate({}); }));
+    TEST_CHECK(waitForState("test/full-queue", "room"));
+    TEST_CHECK(runtime.enqueueUpdate({}));
+    TEST_CHECK(runtime.enqueueCall("fence", {}));
+    TEST_CHECK(waitForState("test/full-queue", "ticks"));
+    TEST_CHECK(store.get("test/full-queue", "ticks") == "2");
+
+    // A replacement drops the second batch before onExit. The new host
+    // must accept a call immediately, and own subsequent getSetting reloads.
+    const bool queuedAfterReload = withFullQueue([&] {
+      runtime.reload(
+          "=new",
+          "noctalia.state.set('mode', noctalia.getSetting('shell.offline_mode'))\n"
+          "function confirm() noctalia.state.set('confirmed', noctalia.state.get('exit')) end\n",
+          {}
+      );
+      return runtime.enqueueCall("confirm", {});
+    });
+    store.removeWatchers(watcherToken);
+    TEST_CHECK(queuedAfterReload);
+    TEST_CHECK(waitForState("test/full-queue", "confirmed"));
+    TEST_CHECK(store.get("test/full-queue", "confirmed") == R"("0:reload:64")");
+    TEST_CHECK(store.get("test/full-queue", "mode") == "true");
+    queueApi.setConfigSnapshot(std::make_shared<const toml::table>(toml::parse("[shell]\noffline_mode = false")));
+    TEST_CHECK(drainUntil([&] { return store.get("test/full-queue", "mode") == "false"; }));
+  }
+
+  {
+    // A tick that needed no worker still counts against the interval if a
+    // subsequent callback installs update(). Fence the check with a Lua call.
+    auto& store = scripting::PluginStateStore::instance();
+    scripting::ScriptRuntime runtime("test/dynamic-update:service", {}, api, {});
+    runtime.start(
+        "=initially-idle",
+        "noctalia.setUpdateInterval(60000)\n"
+        "function onConfigChanged()\n"
+        "  update = function() noctalia.state.set('early', true) end\n"
+        "end\n"
+        "function check() noctalia.state.set('installed', type(update) == 'function') end\n",
+        {}
+    );
+    TEST_CHECK(drainUntil([&] { return runtime.loadedWithoutUpdate(); }));
+    TEST_CHECK(runtime.enqueueUpdate({}));
+    TEST_CHECK(runtime.enqueueSettingsChanged({}));
+    TEST_CHECK(runtime.enqueueUpdate({}));
+    TEST_CHECK(runtime.enqueueCall("check", {}));
+    TEST_CHECK(waitForState("test/dynamic-update", "installed"));
+    TEST_CHECK(store.get("test/dynamic-update", "installed") == "true");
+    TEST_CHECK(!store.get("test/dynamic-update", "early"));
+
+    // Reload clears the old interval. Queue a tick from inside a callback
+    // just before it installs update(). The new function removes itself.
+    constexpr std::uint64_t watcherToken = 0;
+    store.watch("test/dynamic-update", "installing", watcherToken, [&runtime](const std::string&) {
+      TEST_CHECK(!runtime.loadedWithoutUpdate());
+      TEST_CHECK(runtime.enqueueUpdate({}));
+    });
+    runtime.reload(
+        "=dynamic",
+        "function install()\n"
+        "  noctalia.state.set('installing', true)\n"
+        "  update = function() update = nil; noctalia.state.set('ticked', true) end\n"
+        "end\n",
+        {}
+    );
+    TEST_CHECK(drainUntil([&] { return runtime.loadedWithoutUpdate(); }));
+    TEST_CHECK(runtime.enqueueCall("install", {}));
+    TEST_CHECK(drainUntil([&] { return store.get("test/dynamic-update", "ticked") && runtime.loadedWithoutUpdate(); }));
+    store.removeWatchers(watcherToken);
+  }
+
+  {
+    // The old chunk has already published a long interval. Queue the reload
+    // synchronously inside its first update, before that update can publish
+    // another long interval. Neither may throttle the replacement VM.
+    auto& store = scripting::PluginStateStore::instance();
+    scripting::ScriptRuntime runtime("test/reload-interval:service", {}, api, {});
+    constexpr std::uint64_t watcherToken = 0; // Runtime tokens start at 1.
+    store.watch("test/reload-interval", "replace", watcherToken, [&runtime](const std::string&) {
+      runtime.reload(
+          "=default-interval",
+          "local ticks = 0\n"
+          "function update()\n"
+          "  ticks += 1\n"
+          "  noctalia.state.set('tick' .. tostring(ticks), true)\n"
+          "end\n",
+          {}
+      );
+    });
+    runtime.start(
+        "=long-interval",
+        "noctalia.setUpdateInterval(60000)\n"
+        "function update()\n"
+        "  noctalia.setUpdateInterval(60000)\n"
+        "  noctalia.state.set('replace', true)\n"
+        "end\n",
+        {}
+    );
+    TEST_CHECK(waitForState("test/reload-interval", "tick1"));
+    store.removeWatchers(watcherToken);
+    // The load calls update once and the first posted tick always gets
+    // through. Only the second posted tick exercises the interval check.
+    TEST_CHECK(drainUntil([&] {
+      if (store.get("test/reload-interval", "tick3")) return true;
+      TEST_CHECK(runtime.enqueueUpdate({}));
+      return false;
+    }));
+  }
+
+  {
     // A shell config value read via getSetting reloads a runtime without onConfigChanged
     // when it changes, and only then.
     const auto snapshot = [](std::string_view toml) { return std::make_shared<const toml::table>(toml::parse(toml)); };
@@ -259,6 +533,237 @@ int main() {
   ::setenv("NOCTALIA_CONFIG_HOME", (root / "config").c_str(), 1);
   ::setenv("NOCTALIA_STATE_HOME", (root / "state").c_str(), 1);
   ::setenv("NOCTALIA_DATA_HOME", (root / "data").c_str(), 1);
+  {
+    // A source update installs a new directory at the old path. Its entry
+    // names, manifest bytes, script lengths and mtimes stay the same.
+    const auto home = root / "service-swap";
+    const auto live = home / "source/service-swap";
+    const auto staged = home / "next/service-swap";
+    const auto backup = home / "previous";
+    const auto entry = live / "service.luau";
+    const auto script = [](int value) {
+      return "local function value() return " + std::to_string(value)
+          + " end\n"
+            "local revision = -1\n"
+            "function onOutputsChanged() noctalia.state.set('checked', revision) end\n"
+            "function onEnable() noctalia.state.set('lazy', require('./lib/lazy.luau')) end\n"
+            "revision = value() + require('./lib/value.luau')\n"
+            "noctalia.state.set('revision', revision)\n";
+    };
+    for (const auto& dir : {live, staged}) {
+      TEST_CHECK(writeText(
+          dir / "plugin.toml",
+          "id = 'test/service-swap'\nname = 'Directory swap'\nversion = '1.0.0'\nplugin_api = 22\n"
+          "[[service]]\nid = 'service'\nentry = 'service.luau'\n"
+          "[[service]]\nid = 'sibling'\nentry = 'sibling.luau'\n"
+      ));
+      TEST_CHECK(writeText(dir / "lib/value.luau", "return 0\n"));
+      TEST_CHECK(writeText(dir / "service.luau", script(dir == live ? 1 : 2)));
+      // Keep a second reference to the same directory watch. Reattaching just
+      // the modified entry must not reuse the now-dead watch descriptor.
+      TEST_CHECK(writeText(
+          dir / "sibling.luau",
+          "local loads = (noctalia.state.get('sibling_loads') or 0) + 1\n"
+          "noctalia.state.set('sibling_loads', loads)\n"
+          "function onOutputsChanged() noctalia.state.set('sibling_reply', loads) end\n"
+      ));
+    }
+    for (const auto* file : {"plugin.toml", "service.luau", "sibling.luau"}) {
+      std::filesystem::last_write_time(staged / file, std::filesystem::last_write_time(live / file));
+    }
+
+    auto& registry = scripting::PluginRegistry::instance();
+    scripting::PluginRegistry saved;
+    std::swap(registry, saved);
+    registry.setSources({live.parent_path()});
+    registry.scan();
+    auto& state = scripting::PluginStateStore::instance();
+    FileWatcher watcher;
+    TEST_CHECK(watcher.fd() >= 0);
+    const auto awaitRevision = [&](const char* expected) {
+      return drainUntil([&] {
+        watcher.dispatch();
+        return state.get("test/service-swap", "revision") == expected;
+      });
+    };
+    {
+      scripting::PluginServiceHost host(api, nullptr, nullptr, &watcher);
+      // A state write in the chunk can precede delivery of its load result.
+      // Queue a second event on each VM and drain the results posted before
+      // those events ran. The first function survives even a failed require.
+      const auto checkLoaded = [&](const char* expected) {
+        state.set("test/service-swap", "checked", "null");
+        state.set("test/service-swap", "sibling_reply", "null");
+        host.onOutputChange();
+        TEST_CHECK(drainUntil([&] {
+          return state.get("test/service-swap", "checked") == expected
+              && state.get("test/service-swap", "sibling_reply") == "1";
+        }));
+        for (auto& callback : DeferredCall::takePending()) {
+          callback();
+        }
+        TEST_CHECK(state.get("test/service-swap", "sibling_loads") == "1");
+      };
+      host.start({});
+      TEST_CHECK(awaitRevision("1"));
+      checkLoaded("1");
+
+      // Mirror replaceDirectory(), followed by refreshAfterExport() and
+      // Application's onChanged callback. No Git, remote source or config write.
+      std::filesystem::rename(live, backup);
+      std::filesystem::rename(staged, live);
+      std::filesystem::remove_all(backup);
+      registry.scan();
+      const auto resolved = registry.resolve("test/service-swap:service");
+      TEST_CHECK(resolved && resolved->sourcePath == entry && resolved->manifest->version == "1.0.0");
+      host.refresh({});
+      TEST_CHECK(awaitRevision("2"));
+
+      // A subsequent edit must reach the new watch, even with a sibling.
+      TEST_CHECK(writeText(entry, script(3)));
+      TEST_CHECK(awaitRevision("3"));
+      checkLoaded("3");
+
+      // Swap only a required module. Its directory and the service's parent
+      // are both new, even though no entry script or manifest changed.
+      const auto next = home / "modules-only";
+      std::filesystem::copy(live, next, std::filesystem::copy_options::recursive);
+      const auto module = live / "lib/value.luau";
+      TEST_CHECK(writeText(next / "lib/value.luau", "return 1\n"));
+      std::filesystem::last_write_time(next / "lib/value.luau", std::filesystem::last_write_time(module));
+      std::filesystem::rename(live, home / "old-again");
+      std::filesystem::rename(next, live);
+      registry.scan();
+      host.refresh({});
+      TEST_CHECK(awaitRevision("4"));
+      TEST_CHECK(writeText(module, "return 2\n"));
+      TEST_CHECK(awaitRevision("5"));
+      checkLoaded("5");
+
+      const auto replaceModules = [&](std::string_view value, std::string_view lazy) {
+        std::filesystem::copy(live, staged, std::filesystem::copy_options::recursive);
+        TEST_CHECK(writeText(staged / "lib/value.luau", value));
+        TEST_CHECK(writeText(staged / "lib/lazy.luau", lazy));
+        std::filesystem::rename(live, backup);
+        std::filesystem::rename(staged, live);
+        std::filesystem::remove_all(backup);
+        registry.scan();
+        host.refresh({});
+      };
+
+      // The failing module never enters the new VM's successful require set.
+      // Its repair must still be noticed, without rewriting the entry script.
+      replaceModules("return (\n", "return 1\n");
+      checkLoaded("-1");
+      TEST_CHECK(writeText(module, "return 3\n"));
+      TEST_CHECK(awaitRevision("6"));
+      checkLoaded("6");
+
+      // A second directory swap can repair the same failure too. Its entry
+      // bytes are identical and the failed VM has no successful modules.
+      replaceModules("return (\n", "return 1\n");
+      checkLoaded("-1");
+      replaceModules("return 4\n", "return 1\n");
+      TEST_CHECK(awaitRevision("7"));
+      checkLoaded("7");
+
+      // Hold an event after it read the old module and before collectResult
+      // can report it. No old watch exists for this first lazy require.
+      std::binary_semaphore entered(0), resume(0);
+      constexpr std::uint64_t watcherToken = 0;
+      state.watch("test/service-swap", "lazy", watcherToken, [&](const std::string&) {
+        entered.release();
+        TEST_CHECK(resume.try_acquire_for(std::chrono::seconds(2)));
+      });
+      host.enablePlugin("test/service-swap");
+      TEST_CHECK(entered.try_acquire_for(std::chrono::seconds(2)));
+      TEST_CHECK(state.get("test/service-swap", "lazy") == "1");
+      state.removeWatchers(watcherToken);
+      state.set("test/service-swap", "revision", "null");
+      replaceModules("return 4\n", "return 2\n");
+      resume.release();
+      TEST_CHECK(awaitRevision("7"));
+      checkLoaded("7");
+      host.enablePlugin("test/service-swap");
+      TEST_CHECK(drainUntil([&] { return state.get("test/service-swap", "lazy") == "2"; }));
+      checkLoaded("7");
+    }
+    std::swap(registry, saved);
+  }
+
+  {
+    // Retained UI hosts can be active, suspended or retired during publication.
+    // A module callback may have rebuilt a watch before the new catalog arrived.
+    const auto home = root / "retained";
+    const auto live = home / "source/retained";
+    const auto script = live / "main.luau";
+    const auto module = live / "value.luau";
+    const std::string id = "test/retained:control";
+    const std::string code = "local value = require('./value.luau')\n";
+    TEST_CHECK(writeText(
+        live / "plugin.toml",
+        "id = 'test/retained'\nname = 'Retained'\nversion = '1.0.0'\nplugin_api = 22\n"
+        "[[widget]]\nid = 'control'\nentry = 'main.luau'\n"
+    ));
+    TEST_CHECK(writeText(script, code) && writeText(module, "return 1\n"));
+    auto& registry = scripting::PluginRegistry::instance();
+    scripting::PluginRegistry saved;
+    std::swap(registry, saved);
+    registry.setSources({live.parent_path()});
+    registry.scan();
+    TEST_CHECK(registry.resolve(id).has_value());
+    FileWatcher files;
+    auto runtime = std::make_shared<scripting::ScriptRuntime>(id, scripting::ScriptSettings{}, api, live);
+    runtime->start(script.string(), code, {});
+    TEST_CHECK(drainUntil([&] { return runtime->sourcesMatch(code); }));
+
+    scripting::PluginScriptWatcher visible, suspended;
+    auto retired = std::make_unique<scripting::PluginScriptWatcher>();
+    int requests = 0;
+    const auto bind = [&](scripting::PluginScriptWatcher& watcher, FileWatcher::Callback reload) {
+      watcher.start(&files, script, std::move(reload));
+      watcher.trackEntry(id, runtime);
+      const std::vector<std::filesystem::path> paths{module};
+      watcher.setModulePaths(paths);
+    };
+    bind(visible, [&] {
+      ++requests;
+      retired.reset();
+    });
+    bind(*retired, [] { TEST_CHECK(false); });
+    bind(suspended, [] { TEST_CHECK(false); });
+    suspended.stop();
+
+    const auto replace = [&](const char* old, const char* text) {
+      const auto staged = home / "next";
+      std::filesystem::copy(live, staged, std::filesystem::copy_options::recursive);
+      TEST_CHECK(writeText(staged / "value.luau", text));
+      std::filesystem::last_write_time(staged / "value.luau", std::filesystem::last_write_time(module));
+      std::filesystem::rename(live, home / old);
+      std::filesystem::rename(staged, live);
+      registry.scan();
+    };
+    replace("backup", "return 1\n");
+    scripting::PluginScriptWatcher::refreshRetainedEntries();
+    TEST_CHECK(requests == 0 && !suspended.replacementNeedsReload());
+    TEST_CHECK(writeText(home / "backup/value.luau", "return 9\n"));
+    files.dispatch();
+    TEST_CHECK(requests == 0);
+
+    replace("backup2", "return 2\n");
+    visible.setModulePaths({});
+    scripting::PluginScriptWatcher::refreshRetainedEntries();
+    TEST_CHECK(requests == 1 && !retired);
+    TEST_CHECK(suspended.replacementNeedsReload());
+    scripting::PluginScriptWatcher::refreshRetainedEntries();
+    TEST_CHECK(requests == 1);
+    TEST_CHECK(writeText(script, "-- edited\n"));
+    files.dispatch();
+    TEST_CHECK(requests == 2);
+    runtime->stop();
+    std::swap(registry, saved);
+  }
+
   const auto modulePluginDir = root / "module-plugin";
   TEST_CHECK(
       writeText(modulePluginDir / "main.luau", "return true\n")
@@ -872,6 +1377,85 @@ int main() {
       TEST_CHECK(reconciliations == 5);
       config.forceReload();
       TEST_CHECK(reconciliations == 5);
+
+      // Validation and the live registry share immutable revisions. Loading a
+      // different revision into the cache cannot invalidate either registry.
+      auto& live = scripting::PluginRegistry::instance();
+      scripting::PluginRegistry candidate;
+      scripting::applyPluginSourcesToRegistry(candidate, config.config().plugins);
+      const auto* first = candidate.findManifest("test/plugin");
+      TEST_CHECK(first != nullptr && first == live.findManifest("test/plugin"));
+      TEST_CHECK(writeText(path, provider));
+      scripting::PluginRegistry edited;
+      scripting::applyPluginSourcesToRegistry(edited, config.config().plugins);
+      TEST_CHECK(edited.hasEntry("test/plugin:search") && !candidate.hasEntry("test/plugin:search"));
+      TEST_CHECK(writeText(path, original));
+      manager.refresh();
+      TEST_CHECK(reconciliations == 5 && live.findManifest("test/plugin") == first);
+
+      // A one-off export check must not populate either a positive or a
+      // negative cache entry. Keep the original revision alive for comparison.
+      const auto staged = root / "staging" / "plugin.toml";
+      TEST_CHECK(writeText(staged, original));
+      const auto originalFile = scripting::readPluginManifestFile(staged, nullptr);
+      TEST_CHECK(originalFile != nullptr);
+      TEST_CHECK(writeText(staged, provider));
+      auto parsed = scripting::parseStagedPluginManifest(staged, nullptr);
+      TEST_CHECK(parsed && parsed->findEntry("search") != nullptr);
+      TEST_CHECK(writeText(staged, original));
+      TEST_CHECK(scripting::readPluginManifestFile(staged, nullptr) == originalFile);
+      TEST_CHECK(writeText(staged, "id = ["));
+      std::string stageError;
+      TEST_CHECK(!scripting::parseStagedPluginManifest(staged, &stageError) && !stageError.empty());
+      TEST_CHECK(writeText(staged, original));
+      TEST_CHECK(scripting::readPluginManifestFile(staged, nullptr) == originalFile);
+
+      // Identical bytes at a higher-priority path still change the source
+      // directory. An edit below the winner must not trigger reconciliation.
+      const auto local = scripting::plugin_paths::localSourceRoot();
+      TEST_CHECK(local.parent_path().parent_path() == root / "data");
+      const auto shadow = local / "plugin/plugin.toml";
+      TEST_CHECK(writeText(shadow, original));
+      config.forceReload();
+      TEST_CHECK(reconciliations == 6 && live.findPluginDir("test/plugin") == shadow.parent_path());
+      TEST_CHECK(writeText(path, provider));
+      config.forceReload();
+      TEST_CHECK(reconciliations == 6 && !live.hasEntry("test/plugin:search"));
+
+      // A broken or unsupported higher-priority copy cannot hide the valid one.
+      TEST_CHECK(writeText(shadow, "id = ["));
+      config.forceReload();
+      TEST_CHECK(reconciliations == 7 && live.hasEntry("test/plugin:search"));
+      TEST_CHECK(live.findPluginDir("test/plugin") == path.parent_path());
+      TEST_CHECK(writeText(
+          shadow, "id = \"test/plugin\"\nname = \"Newer\"\nversion = \"1.0.0\"\nplugin_api = 99999\n"
+      ));
+      config.forceReload();
+      TEST_CHECK(reconciliations == 7 && live.hasEntry("test/plugin:search"));
+
+      // A direct scan does not replace the manager's last published snapshot.
+      TEST_CHECK(writeText(shadow, original));
+      live.scan();
+      TEST_CHECK(!live.hasEntry("test/plugin:search"));
+      manager.refresh();
+      TEST_CHECK(reconciliations == 8);
+      TEST_CHECK(std::filesystem::remove(shadow));
+      config.forceReload();
+      TEST_CHECK(reconciliations == 9 && live.hasEntry("test/plugin:search"));
+      std::string openError;
+      TEST_CHECK(!scripting::parsePluginManifest(shadow, &openError) && !openError.empty());
+      std::string registryError;
+      TEST_CHECK(!scripting::readPluginManifestFile(shadow, &registryError) && registryError == openError);
+      TEST_CHECK(std::filesystem::create_directory(shadow));
+      manager.refresh();
+      TEST_CHECK(reconciliations == 9 && live.hasEntry("test/plugin:search"));
+      TEST_CHECK(std::filesystem::remove(shadow));
+      TEST_CHECK(writeText(shadow, original));
+      TEST_CHECK(scripting::readPluginManifestFile(shadow, nullptr) != nullptr);
+      TEST_CHECK(std::filesystem::remove(shadow));
+      TEST_CHECK(writeText(path, original));
+      config.forceReload();
+      TEST_CHECK(reconciliations == 10 && !live.hasEntry("test/plugin:search"));
       manager.setOnChanged({});
     }
 

@@ -3,6 +3,7 @@
 #include "scripting/plugin_manifest.h"
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@ namespace scripting {
     const PluginEntry* entry = nullptr;
     std::filesystem::path sourcePath;
     std::filesystem::path pluginDir;
+    PluginDirectoryId directoryId;
 
     std::string fullId() const; // "author/plugin:entry"
   };
@@ -63,15 +65,13 @@ namespace scripting {
     std::optional<std::filesystem::path> findPluginDir(std::string_view pluginId) const;
 
   private:
-    struct LoadedPlugin {
-      PluginManifest manifest;
-      std::filesystem::path dir;
-    };
+    friend class PluginManager;
 
     void scanDir(const std::filesystem::path& dir);
-    const LoadedPlugin* findPlugin(std::string_view pluginId) const;
+    void logPublished() const;
+    const PluginManifestFile* findPlugin(std::string_view pluginId) const;
 
-    std::vector<LoadedPlugin> m_plugins;
+    std::vector<std::shared_ptr<const PluginManifestFile>> m_plugins;
     std::vector<std::filesystem::path> m_sourceRoots;
     std::optional<std::unordered_set<std::string>> m_enabledFilter;
     bool m_scanned = false;

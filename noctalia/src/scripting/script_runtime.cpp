@@ -121,7 +121,7 @@ namespace scripting {
       if (src.launcherResults.has_value()) {
         dest.launcherResults = src.launcherResults;
       }
-      if (src.uiTree.has_value()) {
+      if (src.uiTree) {
         dest.uiTree = src.uiTree;
       }
       if (src.wantsSecondTicks.has_value()) {
@@ -303,15 +303,19 @@ namespace scripting {
     TogglePanelCallback togglePanelCallback;
     SubscriberId nextSubscriberId = 1;
     std::uint64_t generation = 0;
-    std::chrono::milliseconds updateInterval{250};
+    static constexpr auto kDefaultUpdateInterval = std::chrono::milliseconds(250);
+    std::chrono::milliseconds updateInterval = kDefaultUpdateInterval;
     std::chrono::steady_clock::time_point lastUpdateAccepted;
     std::vector<std::chrono::steady_clock::time_point> timeoutHistory;
     std::vector<std::chrono::steady_clock::time_point> errorHistory;
     // Modules already published to subscribers; a fresh host resets it to 0.
     std::size_t reportedModuleCount = 0;
+    std::vector<LuauHost::LoadedModule> loadedModules;
+    bool loadedSuccessfully = false;
     ScriptResult replayState;
     bool replayStateReady = false;
     bool scheduled = false;
+    bool retryQueued = false;
     bool stopping = false;
     bool stopped = false;
     bool updateQueued = false;
@@ -326,14 +330,14 @@ namespace scripting {
     bool hasOnScrollKnown = false;
     bool hasOnKey = false;
     bool hasOnKeyKnown = false;
-    bool hasUpdate = false;
-    bool hasUpdateKnown = false;
+    bool idleWithoutUpdate = false;
+    bool idleCollectionEnabled = false;
     bool unhealthy = false;
     int consecutiveTimeouts = 0;
     // Shell config paths the current load read via noctalia.getSetting. Written on the
     // worker thread, read on the main thread when the config snapshot changes.
     std::unordered_set<std::string> settingDependencies;
-    // Last loaded source, so a getSetting dependency change can reload the script in place.
+    // Most recently accepted source for a getSetting dependency reload.
     std::string lastChunkName;
     std::string lastSource;
     std::uint64_t configListenerId = 0;
@@ -424,6 +428,55 @@ namespace scripting {
       subscribers.erase(id);
     }
 
+    void finishStop() {
+      {
+        std::scoped_lock lock(mutex);
+        queue.clear();
+        stopped = true;
+        scheduled = false;
+      }
+      stopCv.notify_all();
+    }
+
+    // The caller reserved the sole drain under mutex. No other worker can
+    // touch this VM unless the pool actually accepts the task.
+    void postDrain(bool retry = true) {
+      if (ScriptWorkerPool::instance().post([self = shared_from_this()] { self->drain(); })) return;
+
+      {
+        std::scoped_lock lock(mutex);
+        if (!stopping) {
+          scheduled = false;
+          // Keep accepted events, including the initial load. Retry once
+          // next turn, then wait for another event instead of spinning.
+          if (retry && !retryQueued) {
+            retryQueued = true;
+            DeferredCall::callLater([weak = weak_from_this()] {
+              auto self = weak.lock();
+              if (!self) return;
+              {
+                std::scoped_lock guard(self->mutex);
+                self->retryQueued = false;
+                if (self->stopping || self->scheduled || self->queue.empty()) return;
+                self->scheduled = true;
+              }
+              self->postDrain(false);
+            });
+          } else if (!retry) {
+            kLog.warn("plugin {}: no script worker available, deferring until next event", runtimeName);
+          }
+          return;
+        }
+      }
+
+      // This includes a stop that raced the failed post. Never wait for a
+      // nonexistent worker or run the plugin's onExit on the calling thread.
+      kLog.warn("plugin {}: no script worker available, skipping onExit", runtimeName);
+      PluginStateStore::instance().removeWatchers(stateToken);
+      host.reset();
+      finishStop();
+    }
+
     void stop(int exitSignal, ScriptExitReason exitReason) {
       bool shouldSchedule = false;
       {
@@ -450,25 +503,25 @@ namespace scripting {
         }
       }
 
-      if (shouldSchedule) {
-        auto self = shared_from_this();
-        ScriptWorkerPool::instance().post([self] { self->drain(); });
-      }
+      if (shouldSchedule) postDrain();
 
       std::unique_lock lock(mutex);
       stopCv.wait(lock, [this] { return stopped; });
     }
 
+    // Under mutex. A running or pending callback may install update(). A pending
+    // drain whose worker failed to start also needs the next tick to retry it.
+    bool canSkipUpdateLocked() const { return idleWithoutUpdate && !scheduled && queue.empty(); }
+
     bool enqueue(ScriptEvent&& event) {
-      bool shouldSchedule = false;
-      {
-        std::scoped_lock lock(mutex);
+      std::unique_lock lock(mutex);
+      const bool accepted = [&] {
         if (stopped || stopping) {
           return false;
         }
+        const bool replacesHost = event.kind == ScriptEventKind::Load || event.kind == ScriptEventKind::Reload;
         if (unhealthy
-            && event.kind != ScriptEventKind::Reload
-            && event.kind != ScriptEventKind::Load
+            && !replacesHost
             && event.kind != ScriptEventKind::SoundLoadResult
             && event.kind != ScriptEventKind::Stop) {
           return false;
@@ -492,6 +545,7 @@ namespace scripting {
           }
         }
 
+        const bool full = queue.size() >= kMaxQueuedEvents;
         if (event.kind == ScriptEventKind::Update) {
           const auto now = std::chrono::steady_clock::now();
           if (updateQueued || updateRunning) {
@@ -502,15 +556,19 @@ namespace scripting {
                   < std::max(updateInterval - std::chrono::milliseconds(5), std::chrono::milliseconds(1))) {
             return true;
           }
-          updateQueued = true;
+          if (full) {
+            return false; // A rejected tick must not throttle the next attempt.
+          }
           lastUpdateAccepted = now;
+          // Accept the tick on the usual cadence even when it needs no worker.
+          if (canSkipUpdateLocked()) {
+            return true;
+          }
+          updateQueued = true;
         }
 
-        if (queue.size() >= kMaxQueuedEvents && event.kind != ScriptEventKind::SoundLoadResult) {
-          if (event.kind == ScriptEventKind::Update) {
-            updateQueued = false;
-            return false;
-          }
+        // A reload replaces the entire mailbox, even when the old one is full.
+        if (full && !replacesHost && event.kind != ScriptEventKind::SoundLoadResult) {
           if (event.droppable) {
             return false;
           }
@@ -527,12 +585,18 @@ namespace scripting {
           }
         }
 
-        if (event.kind == ScriptEventKind::Load || event.kind == ScriptEventKind::Reload) {
+        if (replacesHost) {
+          lastChunkName = event.chunkName;
+          lastSource = event.source;
+          loadedModules.clear();
+          loadedSuccessfully = false;
           ++generation;
           event.generation = generation;
           queue.clear();
           updateQueued = false;
           updateRunning = false;
+          idleWithoutUpdate = false;
+          updateInterval = kDefaultUpdateInterval;
           lastUpdateAccepted = {};
           replayState = {};
           replayStateReady = false;
@@ -545,17 +609,17 @@ namespace scripting {
         }
 
         queue.push_back(std::move(event));
-        if (!scheduled) {
-          scheduled = true;
-          shouldSchedule = true;
-        }
-      }
+        return true;
+      }();
 
-      if (shouldSchedule) {
-        auto self = shared_from_this();
-        ScriptWorkerPool::instance().post([self] { self->drain(); });
+      // A previous launch may have failed. A coalesced event or a full
+      // queue must still give the pending events a chance to run.
+      if (!scheduled && !queue.empty()) {
+        scheduled = true;
+        lock.unlock();
+        postDrain();
       }
-      return true;
+      return accepted;
     }
 
     void enqueueAsyncResult(std::uint64_t hostId, int callbackRef, process::RunResult result) {
@@ -639,9 +703,10 @@ namespace scripting {
       });
     }
 
-    void enqueueStateWatchResult(int callbackRef, std::string json) {
+    void enqueueStateWatchResult(std::uint64_t hostId, int callbackRef, std::string json) {
       ScriptEvent event;
       event.kind = ScriptEventKind::StateWatchResult;
+      event.hostId = hostId;
       event.callbackRef = callbackRef;
       event.stateJson = std::move(json);
       event.budget = kCallBudget;
@@ -718,10 +783,24 @@ namespace scripting {
     }
 
     void drain() {
+      bool ranScript = false;
       for (;;) {
         ScriptEvent event;
         {
-          std::scoped_lock lock(mutex);
+          std::unique_lock lock(mutex);
+          // Keep exclusive ownership until both checks finish. A panel without
+          // an onClose function can become idle without running any script.
+          if (queue.empty() && host && (ranScript || idleCollectionEnabled) && !stopping) {
+            const bool collect = idleCollectionEnabled;
+            lock.unlock();
+            if (collect) host->collectWhenIdle();
+            // Any callback can add or remove update().
+            const bool absent = ranScript && !host->hasGlobal("update");
+            lock.lock();
+            if (queue.empty() && ranScript) {
+              idleWithoutUpdate = absent;
+            }
+          }
           if (queue.empty() || stopped) {
             scheduled = false;
             return;
@@ -736,13 +815,7 @@ namespace scripting {
 
         if (event.kind == ScriptEventKind::Stop) {
           teardownHost(event.exitSignal, event.snapshot, event.exitReason);
-          {
-            std::scoped_lock lock(mutex);
-            queue.clear();
-            stopped = true;
-            scheduled = false;
-          }
-          stopCv.notify_all();
+          finishStop();
           return;
         }
 
@@ -756,7 +829,12 @@ namespace scripting {
         }
 
         if (result.has_value()) {
+          ranScript = true;
+          const bool loaded = result->ok
+              && (event.kind == ScriptEventKind::Load || event.kind == ScriptEventKind::Reload);
           postResult(std::move(*result));
+          // Publish first. Only this worker may use the VM until drain returns.
+          if (loaded && host) host->collectAfterLoad();
         }
       }
     }
@@ -844,7 +922,7 @@ namespace scripting {
       }
 
       if (event.kind == ScriptEventKind::StateWatchResult) {
-        if (!host->hasStateWatchCallback(event.callbackRef)) {
+        if (event.hostId != host->hostId() || !host->hasStateWatchCallback(event.callbackRef)) {
           return std::nullopt;
         }
         bindingContext.beginCall(event.snapshot);
@@ -981,10 +1059,13 @@ namespace scripting {
       std::weak_ptr<State> weak = shared_from_this();
       const std::string pluginId = runtimeName.substr(0, runtimeName.find(':'));
       const std::uint64_t token = stateToken;
-      host->setStateWatchHandler([weak, pluginId, token](const std::string& key, int callbackRef) {
-        PluginStateStore::instance().watch(pluginId, key, token, [weak, callbackRef](const std::string& json) {
+      // A store notification may already have copied the callback when we
+      // remove watchers on reload. A Lua reference is local to this host.
+      const auto watchHost = host->hostId();
+      host->setStateWatchHandler([weak, pluginId, token, watchHost](const std::string& key, int callbackRef) {
+        PluginStateStore::instance().watch(pluginId, key, token, [weak, watchHost, callbackRef](const std::string& json) {
           if (auto state = weak.lock()) {
-            state->enqueueStateWatchResult(callbackRef, json);
+            state->enqueueStateWatchResult(watchHost, callbackRef, json);
           }
         });
       });
@@ -1053,16 +1134,10 @@ namespace scripting {
       // the dependencies of the previous revision.
       result.modulePathsKnown = true;
 
-      if (ok) {
-        ScriptEvent updateEvent = event;
-        updateEvent.kind = ScriptEventKind::Update;
-        updateEvent.functionName = "update";
-        updateEvent.budget = kCallBudget;
-        if (host->hasGlobal("update")) {
-          bindingContext.beginCall(event.snapshot);
-          ok = host->callGlobalWithBudget("update", kCallBudget);
-          mergeResult(result, collectResult(updateEvent, "update", ok));
-        }
+      if (ok && host->hasGlobal("update")) {
+        bindingContext.beginCall(event.snapshot);
+        ok = host->callGlobalWithBudget("update", kCallBudget);
+        mergeResult(result, collectResult(event, "update", ok));
       }
 
       result.hasOnIpc = host != nullptr && host->hasGlobal("onIpc");
@@ -1071,9 +1146,12 @@ namespace scripting {
       const bool onConfigChangedPresent = host != nullptr && host->hasGlobal("onConfigChanged");
       const bool onScrollPresent = host != nullptr && host->hasGlobal("onScroll");
       const bool onKeyPresent = host != nullptr && host->hasGlobal("onKey");
-      const bool updatePresent = host != nullptr && host->hasGlobal("update");
       {
         std::scoped_lock lock(mutex);
+        if (event.generation != generation) {
+          return result;
+        }
+        loadedSuccessfully = result.ok;
         hasOnIpc = result.hasOnIpc;
         hasOnIpcKnown = true;
         hasOnActivate = onActivatePresent;
@@ -1084,8 +1162,6 @@ namespace scripting {
         hasOnScrollKnown = true;
         hasOnKey = onKeyPresent;
         hasOnKeyKnown = true;
-        hasUpdate = updatePresent;
-        hasUpdateKnown = true;
       }
       return result;
     }
@@ -1123,9 +1199,11 @@ namespace scripting {
       result.callbackName = std::string(callbackName);
       result.ok = ok;
       result.timedOut = host != nullptr && host->lastCallTimedOut();
-      result.patch = bindingContext.patch;
-      result.sideEffects = bindingContext.sideEffects;
-      result.contextMenuRequest = bindingContext.contextMenuRequest;
+      // The next call starts with an empty patch. Do not pin a second copy
+      // of this callback's results in an otherwise idle VM.
+      result.patch = std::move(bindingContext.patch);
+      result.sideEffects = std::move(bindingContext.sideEffects);
+      result.contextMenuRequest = std::move(bindingContext.contextMenuRequest);
       result.hasOnIpcKnown = false;
       if (!ok) {
         // The VM's own message names the failing chunk and line, which for a bad
@@ -1143,12 +1221,24 @@ namespace scripting {
       if (host != nullptr && host->loadedModuleCount() != reportedModuleCount) {
         reportedModuleCount = host->loadedModuleCount();
         result.modulePathsKnown = true;
-        result.modulePaths = host->loadedModulePaths();
+        auto modules = host->loadedModules();
+        result.modulePaths.reserve(modules.size());
+        for (const auto& module : modules) {
+          result.modulePaths.emplace_back(module.path);
+        }
+        std::ranges::sort(result.modulePaths);
+        std::scoped_lock lock(mutex);
+        if (event.generation == generation) {
+          loadedModules = std::move(modules);
+        }
       }
 
       if (result.patch.updateIntervalMs.has_value()) {
         std::scoped_lock lock(mutex);
-        updateInterval = std::chrono::milliseconds(*result.patch.updateIntervalMs);
+        // A reload can be queued while a callback from the previous VM is still running.
+        if (result.generation == generation) {
+          updateInterval = std::chrono::milliseconds(*result.patch.updateIntervalMs);
+        }
       }
 
       updateHealth(result);
@@ -1391,11 +1481,6 @@ namespace scripting {
     if (m_state == nullptr) {
       return;
     }
-    {
-      std::scoped_lock lock(m_state->mutex);
-      m_state->lastChunkName = chunkName;
-      m_state->lastSource = source;
-    }
     ScriptEvent event;
     event.kind = ScriptEventKind::Reload;
     event.chunkName = std::move(chunkName);
@@ -1464,6 +1549,31 @@ namespace scripting {
         });
   }
 
+  bool ScriptRuntime::sourcesMatch(std::string_view source) const {
+    if (!m_state) {
+      return false;
+    }
+    {
+      std::scoped_lock lock(m_state->mutex);
+      if (!m_state->loadedSuccessfully || source != m_state->lastSource) {
+        return false;
+      }
+    }
+    return modulesMatch();
+  }
+
+  bool ScriptRuntime::modulesMatch() const {
+    if (!m_state) {
+      return false;
+    }
+    std::vector<LuauHost::LoadedModule> modules;
+    {
+      std::scoped_lock lock(m_state->mutex);
+      modules = m_state->loadedModules;
+    }
+    return std::ranges::all_of(modules, &LuauHost::LoadedModule::matchesDisk);
+  }
+
   bool ScriptRuntime::hasOnIpc() const {
     if (m_state == nullptr) {
       return false;
@@ -1509,7 +1619,13 @@ namespace scripting {
       return false;
     }
     std::scoped_lock lock(m_state->mutex);
-    return m_state->hasUpdateKnown && !m_state->hasUpdate;
+    return m_state->canSkipUpdateLocked();
+  }
+
+  void ScriptRuntime::setIdleCollectionEnabled(bool enabled) {
+    if (m_state == nullptr) return;
+    std::scoped_lock lock(m_state->mutex);
+    m_state->idleCollectionEnabled = enabled;
   }
 
   bool ScriptRuntime::unhealthy() const {

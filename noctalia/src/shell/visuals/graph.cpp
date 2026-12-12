@@ -30,6 +30,9 @@ Graph::Graph() {
   node->setLineWidth(m_lineWidth);
   node->setGraphFillOpacity(m_fillOpacity);
   m_node = static_cast<GraphNode*>(addChild(std::move(node)));
+  // Static series end at the last real sample. Animated controls advance
+  // explicitly on each tick using the extra point from withExtrapolatedLead.
+  setScroll(0.0F);
   m_paletteConn = paletteChanged().connect([this] { applyPalette(); });
   applyPalette();
 }

@@ -769,9 +769,7 @@ namespace ui {
   void UiTreeReconciler::cancelDragDrop() { m_dragDropController->cancel(); }
 
   bool UiTreeReconciler::reconcile(Flex& host, const UiTreeNode& tree, Renderer& renderer) {
-    std::vector<UiTreeNode> desired;
-    desired.push_back(tree); // single root child of the host container
-    return syncChildren(host, m_rootSlots, desired, renderer);
+    return syncChildren(host, m_rootSlots, {&tree, 1}, renderer);
   }
 
   void UiTreeReconciler::reset() {
@@ -900,7 +898,7 @@ namespace ui {
   }
 
   bool UiTreeReconciler::syncChildren(
-      Node& parent, std::vector<Slot>& slots, const std::vector<UiTreeNode>& desired, Renderer& renderer
+      Node& parent, std::vector<Slot>& slots, std::span<const UiTreeNode> desired, Renderer& renderer
   ) {
     // Fast path: the (type, key) sequence is unchanged — update props in place.
     bool sequenceMatches = slots.size() == desired.size();

@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "pipewire/pipewire_context.h"
+#include "pipewire/pipewire_service.h"
 
 #include <algorithm>
 #include <functional>
@@ -23,6 +24,7 @@ namespace {
 } // namespace
 
 struct WirePlumberMixer::Impl {
+  const PipeWireService& service;
   GMainContext* context = nullptr;
   GCancellable* cancellable = nullptr;
   WpCore* core = nullptr;
@@ -56,14 +58,21 @@ struct WirePlumberMixer::Impl {
   mutable gint glibMaxPriority = G_PRIORITY_DEFAULT;
   mutable int glibPollTimeoutMs = -1;
 
-  Impl() {
+  explicit Impl(const PipeWireService& owner) : service(owner), context(g_main_context_new()) {
+    ensureSession();
+  }
+
+  void ensureSession() {
+    if (core != nullptr || reconnectSource != nullptr) return;
+    // The service already retries the daemon connection. Building a second
+    // WpCore while the graph is absent would only load and tear down modules.
+    // Resume on the first poll after the service acquires its core.
+    if (service.coreHandle() == nullptr) return;
     static gboolean s_wpInit = [] {
       wp_init(static_cast<WpInitFlags>(WP_INIT_PIPEWIRE | WP_INIT_SPA_TYPES));
       return TRUE;
     }();
     (void)s_wpInit;
-
-    context = g_main_context_new();
 
     // Run all WirePlumber setup with our private context pushed as the thread-default. The GTasks that
     // wp_core_load_component / wp_object_activate create capture whatever context is thread-default at
@@ -187,7 +196,7 @@ struct WirePlumberMixer::Impl {
   }
 
   void scheduleReconnect() {
-    if (reconnectSource != nullptr) {
+    if (reconnectSource != nullptr || service.coreHandle() == nullptr) {
       return;
     }
     kLog.info("retrying WirePlumber mixer connection in {}ms", reconnectDelayMs);
@@ -206,10 +215,7 @@ struct WirePlumberMixer::Impl {
       g_source_unref(source);
     }
 
-    if (!self->startSession()) {
-      self->resetSession(false);
-      self->scheduleReconnect();
-    }
+    // ensureSession() checks the service again before the next poll.
     return G_SOURCE_REMOVE;
   }
 
@@ -555,7 +561,7 @@ struct WirePlumberMixer::Impl {
   }
 };
 
-WirePlumberMixer::WirePlumberMixer() : m_impl(std::make_unique<Impl>()) {}
+WirePlumberMixer::WirePlumberMixer(const PipeWireService& service) : m_impl(std::make_unique<Impl>(service)) {}
 WirePlumberMixer::~WirePlumberMixer() = default;
 
 bool WirePlumberMixer::ready() const noexcept { return m_impl->ready; }
@@ -576,7 +582,10 @@ int WirePlumberMixer::pollTimeoutMs() const {
   return t == 0 ? 4 : t;
 }
 
-void WirePlumberMixer::doAddPollFds(std::vector<pollfd>& fds) { m_impl->addPollFds(fds); }
+void WirePlumberMixer::doAddPollFds(std::vector<pollfd>& fds) {
+  m_impl->ensureSession();
+  m_impl->addPollFds(fds);
+}
 
 void WirePlumberMixer::dispatch(const std::vector<pollfd>& fds, std::size_t startIdx) {
   m_impl->dispatch(fds, startIdx);

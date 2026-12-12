@@ -474,6 +474,7 @@
         "use-thresholds": "使用充电阈值"
       },
       "design-capacity": "相对于设计容量",
+      "empty": "暂无电源信息",
       "health": "电池健康度",
       "performance-inhibited": "性能模式不可用",
       "peripherals": "已连接的设备",

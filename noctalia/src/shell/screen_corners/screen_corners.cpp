@@ -2,6 +2,7 @@
 
 #include "config/config_service.h"
 #include "core/ui_phase.h"
+#include "shell/render/screen_corner_node.h"
 #include "shell/render/shell_render_styles.h"
 #include "shell/screen_corners/screen_corner.h"
 #include "wayland/wayland_connection.h"
@@ -101,7 +102,7 @@ void ScreenCorners::onOutputChange() {
 void ScreenCorners::requestRedraw() {
   for (auto& inst : m_instances) {
     for (auto& corner : inst->corners) {
-      if (corner.surface != nullptr) {
+      if (corner.surface != nullptr && corner.surface->renderContext() != nullptr) {
         corner.surface->requestRedraw();
       }
     }
@@ -144,18 +145,37 @@ void ScreenCorners::ensureSurfaces() {
 
       auto& corner = inst->corners[i];
       corner.surface = std::make_unique<LayerSurface>(*m_wayland, std::move(surfaceConfig));
-      corner.surface->setRenderContext(m_renderContext);
+      corner.surface->setClickThrough(true);
 
       auto* cornerPtr = &corner;
       const int cornerIndex = i;
 
+      corner.surface->setClosedCallback([cornerPtr] { cornerPtr->buffer.reset(); });
+      // Scale changes already request layout. Coalesce them with configure
+      // before allocating or committing a replacement buffer.
       corner.surface->setConfigureCallback([cornerPtr](std::uint32_t, std::uint32_t) {
         cornerPtr->surface->requestLayout();
       });
-      corner.surface->setPrepareFrameCallback([this, cornerPtr, size, cornerIndex](bool, bool) {
-        auto& target = cornerPtr->surface->renderTarget();
-        const auto width = target.logicalWidth() == 0 ? size : target.logicalWidth();
-        const auto height = target.logicalHeight() == 0 ? size : target.logicalHeight();
+      corner.surface->setPrepareFrameCallback([this, cornerPtr, cornerIndex](bool, bool) {
+        auto& surface = *cornerPtr->surface;
+        if (!surface.isRunning()) {
+          return;
+        }
+        const auto width = surface.width();
+        const auto height = surface.height();
+        if (surface.renderContext() == nullptr) {
+          const auto paint = [&surface, cornerIndex](std::span<std::uint32_t> pixels, std::uint32_t stride) {
+            paintScreenCornerMask(
+                pixels, stride, surface.width(), surface.height(), surface.effectiveBufferScale(),
+                cornerPosition(cornerIndex)
+            );
+          };
+          if (cornerPtr->buffer.present(surface, m_wayland->shm(), paint)) {
+            return;
+          }
+          // Once the renderer owns this wl_surface it also owns all future presents.
+          surface.setRenderContext(m_renderContext);
+        }
         if (cornerPtr->sceneRoot == nullptr || cornerPtr->builtWidth != width || cornerPtr->builtHeight != height) {
           UiPhaseScope layoutPhase(UiPhase::Layout);
           buildCornerScene(*cornerPtr, width, height, cornerIndex);
@@ -166,7 +186,6 @@ void ScreenCorners::ensureSurfaces() {
         ok = false;
         break;
       }
-      corner.surface->setInputRegion({});
     }
 
     if (ok) {

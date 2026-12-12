@@ -23,6 +23,7 @@
 namespace {
 
   constexpr Logger kLog("desktop");
+  constexpr auto kMaskRetryDelay = std::chrono::seconds(5);
 
   DesktopWidgetState* findStateById(DesktopWidgetsSnapshot& snapshot, const std::string& id) {
     for (auto& widget : snapshot.widgets) {
@@ -56,10 +57,14 @@ void DesktopWidgetsHost::initialize(const DesktopWidgetServices& services) {
   m_factory = std::make_unique<DesktopWidgetFactory>(services.runtime);
 }
 
-void DesktopWidgetsHost::setWallpaperMasks(const OutputWallpaperMaskMap& masks) {
+void DesktopWidgetsHost::setWallpaperMasks(const OutputWallpaperMaskMap& masks, std::string_view publishedOutput) {
   for (auto it = m_wallpaperMasks.begin(); it != m_wallpaperMasks.end();) {
     const auto desired = masks.find(it->first);
     if (desired != masks.end() && desired->second == it->second.descriptor) {
+      if (it->first == publishedOutput && !it->second.validated) {
+        it->second.republished = true;
+        scheduleWallpaperMaskRetry(it->first, it->second);
+      }
       ++it;
       continue;
     }
@@ -67,37 +72,57 @@ void DesktopWidgetsHost::setWallpaperMasks(const OutputWallpaperMaskMap& masks) 
   }
 
   if (m_textureCache != nullptr) {
-    RenderBackend* backend = m_renderContext != nullptr ? &m_renderContext->backend() : nullptr;
     for (const auto& [outputName, descriptor] : masks) {
-      if (m_wallpaperMasks.contains(outputName)) {
+      auto [it, inserted] = m_wallpaperMasks.try_emplace(outputName);
+      if (!inserted) {
         continue;
       }
-      const auto onChange = [this, name = outputName] { onWallpaperMaskTextureChanged(name); };
-      const TextureCoverage coverage = wallpaperMaskCoverage(outputName);
-      m_wallpaperMasks.emplace(
-          outputName,
-          LoadedWallpaperMask{
-              .descriptor = descriptor,
-              .mask = m_textureCache->acquire(
-                  SharedTextureRequest{
-                      .path = descriptor.path, .kind = SharedTextureKind::AlphaMask, .coverage = coverage
-                  },
-                  backend, onChange
-              ),
-              .wallpaper = m_textureCache->acquire(
-                  SharedTextureRequest{
-                      .path = descriptor.wallpaperPath, .kind = SharedTextureKind::Color, .coverage = coverage
-                  },
-                  backend, onChange
-              ),
-          }
-      );
+      it->second.descriptor = descriptor;
+      loadWallpaperMask(outputName, it->second);
       validateWallpaperMask(outputName);
     }
   }
   for (auto& instance : m_instances) {
     updateWallpaperMask(*instance);
   }
+}
+
+void DesktopWidgetsHost::loadWallpaperMask(const std::string& outputName, LoadedWallpaperMask& loaded) {
+  loaded.republished = false;
+  loaded.retryAfter.reset();
+  RenderBackend* backend = m_renderContext != nullptr ? &m_renderContext->backend() : nullptr;
+  const auto onChange = [this, name = outputName] { onWallpaperMaskTextureChanged(name); };
+  const TextureCoverage coverage = wallpaperMaskCoverage(outputName);
+  loaded.mask = m_textureCache->acquire(
+      SharedTextureRequest{.path = loaded.descriptor.path, .kind = SharedTextureKind::AlphaMask, .coverage = coverage},
+      backend, onChange
+  );
+  loaded.wallpaper = m_textureCache->acquire(
+      SharedTextureRequest{
+          .path = loaded.descriptor.wallpaperPath, .kind = SharedTextureKind::Color, .coverage = coverage
+      },
+      backend, onChange
+  );
+}
+
+void DesktopWidgetsHost::scheduleWallpaperMaskRetry(const std::string& outputName, LoadedWallpaperMask& loaded) {
+  // Keep one trailing publication, even if a plugin fixes the same file and only publishes once.
+  // Replacing the descriptor destroys its timer. A rejected mask never polls on its own.
+  if (!loaded.republished || !loaded.retryAfter || loaded.retry.active()) {
+    return;
+  }
+  const auto remaining = *loaded.retryAfter - std::chrono::steady_clock::now();
+  const auto delay = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+  loaded.retry.start(delay, [this, name = outputName] {
+    const auto it = m_wallpaperMasks.find(name);
+    if (it == m_wallpaperMasks.end() || m_textureCache == nullptr || m_config == nullptr || m_wayland == nullptr
+        || desktop_widgets::findOutputByKey(*m_wayland, name) == nullptr
+        || m_config->getWallpaperPath(name) != it->second.descriptor.wallpaperPath) {
+      return;
+    }
+    loadWallpaperMask(name, it->second);
+    onWallpaperMaskTextureChanged(name);
+  });
 }
 
 TextureCoverage DesktopWidgetsHost::wallpaperMaskCoverage(const std::string& outputName) const {
@@ -113,6 +138,11 @@ TextureCoverage DesktopWidgetsHost::wallpaperMaskCoverage(const std::string& out
 
 void DesktopWidgetsHost::refreshWallpaperMasks() {
   for (auto& [outputName, loaded] : m_wallpaperMasks) {
+    if (loaded.retryAfter) {
+      // The output may have been disconnected when a pending publication came due.
+      scheduleWallpaperMaskRetry(outputName, loaded);
+      continue;
+    }
     const TextureCoverage coverage = wallpaperMaskCoverage(outputName);
     loaded.mask.setCoverage(coverage);
     loaded.wallpaper.setCoverage(coverage);
@@ -124,31 +154,40 @@ void DesktopWidgetsHost::refreshWallpaperMasks() {
 
 void DesktopWidgetsHost::validateWallpaperMask(const std::string& outputName) {
   const auto it = m_wallpaperMasks.find(outputName);
-  if (it == m_wallpaperMasks.end() || it->second.validated) {
+  if (it == m_wallpaperMasks.end() || it->second.validated || it->second.retryAfter) {
     return;
   }
 
   LoadedWallpaperMask& loaded = it->second;
   if (!loaded.mask.empty() && !loaded.wallpaper.empty() && !loaded.mask.failed() && !loaded.wallpaper.failed()) {
-    const TextureHandle maskTexture = loaded.mask.texture();
-    const TextureHandle wallpaperTexture = loaded.wallpaper.texture();
-    if (!maskTexture.valid() || !wallpaperTexture.valid()) {
-      return;
-    }
-    if (maskTexture.sourceWidth == wallpaperTexture.sourceWidth
-        && maskTexture.sourceHeight == wallpaperTexture.sourceHeight) {
-      loaded.validated = true;
-      loaded.wallpaper.reset();
-      return;
-    }
+    checkWallpaperMaskDimensions(outputName, loaded, loaded.mask.texture(), loaded.wallpaper.texture());
+    return;
   }
 
+  kLog.warn("failed to load wallpaper mask or wallpaper for {}", outputName);
+  m_wallpaperMasks.erase(it);
+}
+
+void DesktopWidgetsHost::checkWallpaperMaskDimensions(
+    const std::string& outputName, LoadedWallpaperMask& loaded, TextureHandle mask, TextureHandle wallpaper
+) {
+  if (!mask.valid() || !wallpaper.valid()) {
+    return;
+  }
+  if (mask.sourceWidth == wallpaper.sourceWidth && mask.sourceHeight == wallpaper.sourceHeight) {
+    loaded.validated = true;
+    loaded.republished = false;
+    loaded.wallpaper.reset();
+    return;
+  }
   kLog.warn(
       "rejected wallpaper mask with invalid source dimensions for {} (mask {}x{} wallpaper {}x{})", outputName,
-      loaded.mask.texture().sourceWidth, loaded.mask.texture().sourceHeight,
-      loaded.wallpaper.texture().sourceWidth, loaded.wallpaper.texture().sourceHeight
+      mask.sourceWidth, mask.sourceHeight, wallpaper.sourceWidth, wallpaper.sourceHeight
   );
-  m_wallpaperMasks.erase(it);
+  loaded.mask.reset();
+  loaded.wallpaper.reset();
+  loaded.retryAfter = std::chrono::steady_clock::now() + kMaskRetryDelay;
+  scheduleWallpaperMaskRetry(outputName, loaded);
 }
 
 void DesktopWidgetsHost::onWallpaperMaskTextureChanged(const std::string& outputName) {
@@ -476,6 +515,7 @@ void DesktopWidgetsHost::updateWallpaperMask(DesktopWidgetInstance& instance) {
   const WallpaperSpanParams span = fillMode == WallpaperFillMode::Span
       ? computeWallpaperSpanParams(m_wayland->outputs(), output->name)
       : WallpaperSpanParams{};
+  const Vec2 imageSize = wallpaperImageSize(texture, fillMode);
   applyWallpaperMask(
       instance,
       WallpaperMaskDrawParams{
@@ -486,8 +526,8 @@ void DesktopWidgetsHost::updateWallpaperMask(DesktopWidgetInstance& instance) {
           .surfaceOffsetY = static_cast<float>(instance.surface->marginTop()),
           .outputWidth = desktop_widgets::outputLogicalWidth(*output),
           .outputHeight = desktop_widgets::outputLogicalHeight(*output),
-          .imageWidth = static_cast<float>(texture.width),
-          .imageHeight = static_cast<float>(texture.height),
+          .imageWidth = imageSize.x,
+          .imageHeight = imageSize.y,
           .fillMode = static_cast<float>(fillMode),
           .span = span,
       }

@@ -209,6 +209,62 @@ HomeTab::~HomeTab() {
   }
 }
 
+// The shortcut runtimes and watches belong to the panel session. Keep them
+// independent of whether Home ever needs its buttons and card layout.
+void HomeTab::onPanelOpen() {
+  const auto& shortcuts =
+      m_config != nullptr ? m_config->config().controlCenter.shortcuts : std::vector<ShortcutConfig>{};
+  const std::size_t count = std::min(shortcuts.size(), std::size_t{6});
+
+  // Keep Shortcut instances across open/close so plugin file watches and runtimes
+  // are not recreated on every Control Center open. Match by id/type from config.
+  std::vector<std::unique_ptr<Shortcut>> previous;
+  previous.reserve(m_shortcutPads.size());
+  for (auto& pad : m_shortcutPads) {
+    previous.push_back(std::move(pad.shortcut));
+  }
+  m_shortcutPads.clear();
+
+  auto takeReusable = [&previous](std::string_view type) -> std::unique_ptr<Shortcut> {
+    for (auto it = previous.begin(); it != previous.end(); ++it) {
+      if (*it != nullptr && (*it)->id() == type) {
+        auto found = std::move(*it);
+        previous.erase(it);
+        return found;
+      }
+    }
+    return nullptr;
+  };
+
+  // A plugin shortcut seeds its Luau runtime once, at construction. Plugin settings changed
+  // since the last opening means every reusable plugin instance is stale, so drop it and let
+  // ShortcutRegistry::create() re-seed from the current config. Match on the id syntax, not
+  // the registry: a disabled plugin has already left the registry and must not be reused.
+  const bool pluginsChanged = m_config != nullptr && !(m_config->config().plugins == m_lastPlugins);
+  if (m_config != nullptr) {
+    m_lastPlugins = m_config->config().plugins;
+  }
+
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto& sc = shortcuts[i];
+    auto shortcut = takeReusable(sc.type);
+    if (shortcut != nullptr && pluginsChanged && scripting::isValidPluginEntryId(sc.type)) {
+      shortcut.reset();
+    }
+    const bool reused = shortcut != nullptr;
+    if (!reused) {
+      shortcut = ShortcutRegistry::create(sc.type, m_services);
+    }
+    if (shortcut == nullptr) {
+      continue;
+    }
+    if (reused) {
+      shortcut->onPanelOpen();
+    }
+    m_shortcutPads.push_back(ShortcutPad{.shortcut = std::move(shortcut)});
+  }
+}
+
 std::unique_ptr<Flex> HomeTab::create() {
   const float scale = contentScale();
   const std::string displayName = sessionDisplayName();
@@ -252,6 +308,19 @@ std::unique_ptr<Flex> HomeTab::create() {
             },
         })
     );
+  }
+
+  for (Image* layer : {m_wallpaperPlaceholder, m_wallpaperBg}) {
+    layer->setPaletteScrim([] {
+      const Color surface = colorForRole(ColorRole::Surface);
+      const Color opaque = rgba(surface.r, surface.g, surface.b, surface.a * 0.9F);
+      const Color clear = rgba(surface.r, surface.g, surface.b, 0.0F);
+      return ImageScrim{
+          .direction = GradientDirection::Horizontal,
+          .stops = {{{0.0F, opaque}, {0.25F, opaque}, {0.9F, clear}, {1.0F, clear}}},
+          .enabled = true,
+      };
+    });
   }
 
   m_radiusChangedConn = Style::cornerRadiusChanged().connect([this] {
@@ -553,10 +622,6 @@ std::unique_ptr<Flex> HomeTab::create() {
   bottomRow->addChild(std::move(leftColumn));
 
   // --- Shortcuts (right of media + clock) ---
-  const auto& shortcuts =
-      m_config != nullptr ? m_config->config().controlCenter.shortcuts : std::vector<ShortcutConfig>{};
-  const std::size_t count = std::min(shortcuts.size(), std::size_t{6});
-
   auto grid = std::make_unique<GridView>();
   grid->setColumns(kHomeShortcutGridColumns);
   grid->setColumnGap(Style::spaceMd * scale);
@@ -570,58 +635,14 @@ std::unique_ptr<Flex> HomeTab::create() {
   grid->setFlexGrow(kHomeShortcutsFlexGrow);
   m_shortcutsGrid = grid.get();
 
-  // Keep Shortcut instances across open/close so plugin file watches and runtimes
-  // are not recreated on every Control Center open. Match by id/type from config.
-  std::vector<std::unique_ptr<Shortcut>> previous;
-  previous.reserve(m_shortcutPads.size());
-  for (auto& pad : m_shortcutPads) {
-    previous.push_back(std::move(pad.shortcut));
-  }
-  m_shortcutPads.clear();
-
-  auto takeReusable = [&previous](std::string_view type) -> std::unique_ptr<Shortcut> {
-    for (auto it = previous.begin(); it != previous.end(); ++it) {
-      if (*it != nullptr && (*it)->id() == type) {
-        auto found = std::move(*it);
-        previous.erase(it);
-        return found;
-      }
-    }
-    return nullptr;
-  };
-
-  // A plugin shortcut seeds its Luau runtime once, at construction. Plugin settings changed
-  // since the last build means every reusable plugin instance is stale, so drop it and let
-  // ShortcutRegistry::create() re-seed from the current config. Match on the id syntax, not
-  // the registry: a disabled plugin has already left the registry and must not be reused.
-  const bool pluginsChanged = m_config != nullptr && !(m_config->config().plugins == m_lastPlugins);
-  if (m_config != nullptr) {
-    m_lastPlugins = m_config->config().plugins;
-  }
-
-  for (std::size_t i = 0; i < count; ++i) {
-    const auto& sc = shortcuts[i];
-    auto shortcut = takeReusable(sc.type);
-    if (shortcut != nullptr && pluginsChanged && scripting::isValidPluginEntryId(sc.type)) {
-      shortcut.reset();
-    }
-    const bool reused = shortcut != nullptr;
-    if (!reused) {
-      shortcut = ShortcutRegistry::create(sc.type, m_services);
-    }
-    if (shortcut == nullptr) {
-      continue;
-    }
-    if (reused) {
-      shortcut->onPanelOpen();
-    }
-
+  for (std::size_t padIdx = 0; padIdx < m_shortcutPads.size(); ++padIdx) {
+    auto& pad = m_shortcutPads[padIdx];
+    const auto& shortcut = pad.shortcut;
     const bool showLabels = m_config != nullptr ? m_config->config().controlCenter.showShortcutLabels : true;
     const std::string label = shortcut->displayLabel();
     const bool enabled = shortcut->enabled();
     const bool isActive = shortcut->isToggle() && shortcut->active();
 
-    const std::size_t padIdx = m_shortcutPads.size();
     auto btn = ui::button({
         .text = showLabels ? std::optional<std::string>{label} : std::nullopt,
         .glyph = shortcut->displayIcon(),
@@ -679,12 +700,9 @@ std::unique_ptr<Flex> HomeTab::create() {
         return true;
       });
     }
-    ShortcutPad pad;
-    pad.shortcut = std::move(shortcut);
     pad.button = btnPtr;
     pad.glyph = btnPtr->glyph();
     pad.label = btnPtr->label();
-    m_shortcutPads.push_back(std::move(pad));
     grid->addChild(std::move(btn));
   }
 
@@ -1088,17 +1106,6 @@ void HomeTab::layoutWallpaperBackground(Renderer& renderer) {
   const float ch = std::max(0.0F, m_userCard->height() - bw * 2.0F);
   const float radius = std::max(0.0F, Style::scaledRadiusXl(contentScale()) - bw);
 
-  const Color surface = colorForRole(ColorRole::Surface);
-  const Color translucentSurface = rgba(surface.r, surface.g, surface.b, surface.a * 0.9F);
-  const Color transparentSurface = rgba(surface.r, surface.g, surface.b, 0.0F);
-  const ImageScrim scrim{
-      .direction = GradientDirection::Horizontal,
-      .stops =
-          {GradientStop{0.0F, translucentSurface}, GradientStop{0.25F, translucentSurface},
-           GradientStop{0.9F, transparentSurface}, GradientStop{1.0F, transparentSurface}},
-      .enabled = true,
-  };
-
   for (Image* layer : {m_wallpaperPlaceholder, m_wallpaperBg}) {
     if (layer == nullptr) {
       continue;
@@ -1106,7 +1113,6 @@ void HomeTab::layoutWallpaperBackground(Renderer& renderer) {
     layer->setPosition(bw, bw);
     layer->setSize(cw, ch);
     layer->setRadius(radius);
-    layer->setScrim(scrim);
   }
 
   syncWallpaperBackground(renderer);
