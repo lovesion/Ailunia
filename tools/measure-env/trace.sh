@@ -4,6 +4,9 @@
 #   SKIP_TOGGLES=1 skips the panel toggles (startup-only profile).
 set -euo pipefail
 
+# Resolve the sampler relative to this script before starting the session.
+sampler=$(realpath -e -- "$(dirname -- "$0")/../idle-sample.py")
+
 variant=$1
 build=$2
 src=$3
@@ -79,7 +82,7 @@ for _ in 1 2 3; do
 done
 sleep 20
 
-python3 "$(dirname "$0")/../../idle-sample.py" "$pid" --count 20 --anon-maps \
+python3 "$sampler" "$pid" --count 20 --anon-maps \
   >"$root/trace-window.csv" 2>"$root/trace-window.txt" || true
 
 echo "stopping shell"

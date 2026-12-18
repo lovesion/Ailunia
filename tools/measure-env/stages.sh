@@ -3,6 +3,9 @@
 # Usage: stages.sh <variant> <build-dir>
 set -euo pipefail
 
+# Resolve the sampler relative to this script before starting the session.
+sampler=$(realpath -e -- "$(dirname -- "$0")/../idle-sample.py")
+
 variant=$1
 build=$2
 root=${AILUNIA_MEASURE_ROOT:-$HOME/.local/state/ailunia-measure}/$variant
@@ -57,7 +60,7 @@ done
 sleep 30
 echo "stats: $("$build/ailunia" msg plugins stats 2>/dev/null | tail -1)"
 
-sample() { python3 "$(dirname "$0")/../../idle-sample.py" "$pid" --count 30 --anon-maps >"$root/stage-$1.csv" 2>/dev/null; }
+sample() { python3 "$sampler" "$pid" --count 30 --anon-maps >"$root/stage-$1.csv" 2>/dev/null; }
 
 sample startup
 for _ in 1 2 3; do "$build/ailunia" msg panel-toggle launcher >/dev/null; sleep 4; done

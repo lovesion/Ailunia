@@ -17,11 +17,14 @@
 ```sh
 bash tools/measure-env/setup.sh base /path/to/checkout /path/to/build
 bash tools/measure-env/measure.sh base /path/to/build
-python3 tools/measure-env/summarize.py base/startup.csv base/after.csv
+run_dir="${AILUNIA_MEASURE_ROOT:-$HOME/.local/state/ailunia-measure}/base"
+python3 tools/measure-env/summarize.py "$run_dir/startup.csv" "$run_dir/after.csv"
 # 面板分阶段 / heaptrack
 bash tools/measure-env/stages.sh base /path/to/build
 bash tools/measure-env/trace.sh base /path/to/build /path/to/checkout
 ```
+
+汇总脚本接受一个或多个 CSV 路径，每个文件输出一行。也可沿用成对传入标签和路径的形式，如 `summarize.py startup "$run_dir/startup.csv" after "$run_dir/after.csv"`。
 
 结果按时间戳存到 `${AILUNIA_MEASURE_RESULTS:-$HOME/.local/state/ailunia-measure/results}`。
 

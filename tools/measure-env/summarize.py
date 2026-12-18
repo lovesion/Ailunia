@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Summarize idle-sample CSVs for the 12-plugin A/B protocol.
 
-All values are KiB medians over the sample rows; the last column pair is the
-kernel's Pss_Anon + Pss_Shmem combination (median and minimum in the window).
+Values are printed in MiB. AnonShm is the per-row Pss_Anon + Pss_Shmem
+combination (median and minimum in the window).
 
-Usage: summarize.py <label.csv> [<label2.csv> ...]
+Usage: summarize.py <file.csv> [<file2.csv> ...]
+       summarize.py <label> <path> [<label2> <path2> ...]
 """
 
+import argparse
 import csv
 import statistics
-import sys
 
 COLUMNS = ("Pss_KiB", "Rss_KiB", "Pss_Anon_KiB", "Pss_File_KiB", "Pss_Shmem_KiB", "SwapPss_KiB")
 
@@ -41,10 +42,17 @@ def show(label, path):
 
 
 def main():
-    labels = sys.argv[1::2]
-    paths = sys.argv[2::2]
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("inputs", nargs="+", metavar="CSV")
+    inputs = parser.parse_args().inputs
+    if all(item.lower().endswith(".csv") for item in inputs):
+        windows = ((path, path) for path in inputs)
+    elif len(inputs) % 2 == 0:
+        windows = zip(inputs[::2], inputs[1::2])
+    else:
+        parser.error("provide CSV paths or complete label/path pairs")
     print(f"{'window':28} PSS    RSS    Anon   File  Shmem  AnonShm     (min)")
-    for label, path in zip(labels, paths):
+    for label, path in windows:
         show(label, path)
 
 

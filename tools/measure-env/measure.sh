@@ -13,6 +13,9 @@
 # anonymous RSS by mapping group from smaps).
 set -euo pipefail
 
+# Resolve the sampler relative to this script before starting the session.
+sampler=$(realpath -e -- "$(dirname -- "$0")/../idle-sample.py")
+
 variant=$1
 build=$2
 keep=${3:-}
@@ -82,7 +85,7 @@ echo "stats: ${stats:-none}"
 "$build/ailunia" --version >"$root/version.txt" 2>&1 || true
 
 sleep 35
-python3 "$(dirname "$0")/../../idle-sample.py" "$pid" --count 75 --anon-maps \
+python3 "$sampler" "$pid" --count 75 --anon-maps \
   >"$root/startup.csv" 2>"$root/startup-summary.txt"
 
 for _ in 1 2 3; do
@@ -94,7 +97,7 @@ for _ in 1 2 3; do
   sleep 3
 done
 sleep 35
-python3 "$(dirname "$0")/../../idle-sample.py" "$pid" --count 75 --anon-maps \
+python3 "$sampler" "$pid" --count 75 --anon-maps \
   >"$root/after.csv" 2>"$root/after-summary.txt"
 
 grim "$root/shot.png" 2>/dev/null || true
